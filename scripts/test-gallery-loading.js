@@ -35,11 +35,7 @@ const configPath = path.join(tempRoot, 'config.json');
 fs.writeFileSync(configPath, JSON.stringify({
     [user]: {
         general: {
-            wallpaperconfig: {
-                selectedwallpapers: {
-                    Monitor0: { playlist: { items } }
-                }
-            }
+            playlists: [{ name: '1', items }, { name: '2', items: items.slice(-1) }]
         }
     }
 }), 'utf8');
@@ -424,7 +420,7 @@ async function scenario(label, run) {
 
     const originalConfig = fs.readFileSync(configPath, 'utf8');
     const changed = JSON.parse(originalConfig);
-    changed[user].general.wallpaperconfig.selectedwallpapers.Monitor0.playlist.items = items.slice(0, 2);
+    changed[user].general.playlists[0].items = items.slice(0, 2);
     fs.writeFileSync(configPath, JSON.stringify(changed), 'utf8');
     await cached.handleMessage({ type: 'loadGallery' });
     assert.equal(playlistReads, 3, 'config file signature invalidates completed results');
@@ -449,7 +445,7 @@ async function scenario(label, run) {
     assert.equal(playlistReads, 7, 'failed forced refresh must not reuse an old completed key');
     assert.equal(cached.wallpaperEntries.length, 2);
 
-    changed.OtherAccount.general.wallpaperconfig.selectedwallpapers.Monitor0.playlist.items = [];
+    changed.OtherAccount.general.playlists[0].items = [];
     fs.writeFileSync(configPath, JSON.stringify(changed), 'utf8');
     await cached.handleMessage({ type: 'loadGallery' });
     assert.equal(cached.wallpaperEntries.length, 0);
@@ -457,6 +453,17 @@ async function scenario(label, run) {
     await wait(0);
     await cached.handleMessage({ type: 'loadGallery' });
     assert.equal(playlistReads, emptyReads, 'a valid empty playlist is also cached');
+    assert.deepEqual(cached.wallpaperPlaylistNames, ['1', '2']);
+    await cached.handleMessage({ type: 'selectWallpaperPlaylist', name: '2' });
+    assert.equal(globalState.get(engine.WALLPAPER_PLAYLIST_KEY), '2');
+    assert.equal(cached.wallpaperPlaylistName, '2');
+    assert.deepEqual(cached.wallpaperEntries.map(entry => entry.path), items.slice(-1));
+    await cached.handleMessage({ type: 'selectWallpaperPlaylist', name: 'missing' });
+    assert.equal(globalState.get(engine.WALLPAPER_PLAYLIST_KEY), '2');
+    delete changed.OtherAccount.general.playlists[1];
+    fs.writeFileSync(configPath, JSON.stringify(changed), 'utf8');
+    await cached.handleMessage({ type: 'loadGallery' });
+    assert.equal(cached.wallpaperPlaylistName, '1', 'deleted selection falls back to the first saved playlist');
     fs.writeFileSync(configPath, originalConfig, 'utf8');
     console.log('PASS first-entry/concurrent/completed cache, explicit refresh, config/account/removal invalidation and failure retry');
 

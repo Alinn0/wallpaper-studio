@@ -12,6 +12,7 @@ const REMOVED_KEY = 'wallpaperStudioWallpaperRemoved';
 const PROPERTIES_KEY = 'wallpaperStudioWallpaperProperties';
 /** 上次判定出的「当前壁纸引擎用户」，用于跨启动核验用户名是否变过。 */
 export const WALLPAPER_USER_KEY = 'wallpaperStudioWallpaperUser';
+export const WALLPAPER_PLAYLIST_KEY = 'wallpaperStudioWallpaperPlaylist';
 /** 未登录 / 默认用户节点，例如 defaultuser100000。 */
 const DEFAULT_USER_PATTERN = /^defaultuser\d*$/i;
 
@@ -52,29 +53,44 @@ function listWallpaperUsers(root: any): string[] {
     return Object.keys(root || {}).filter(key => !key.startsWith('?'));
 }
 
-/** 读取单个用户的播放列表（合并该用户下所有显示器的条目）。 */
-function readUserPlaylist(root: any, user: string): string[] {
-    const selected = root?.[user]?.general?.wallpaperconfig?.selectedwallpapers;
-    if (!selected || typeof selected !== 'object') { return []; }
-    const result: string[] = [];
-    for (const monitor of Object.values(selected)) {
-        const items = (monitor as any)?.playlist?.items;
-        if (!Array.isArray(items)) { continue; }
-        for (const item of items) {
-            if (typeof item === 'string' && item.trim()) { result.push(item.trim()); }
-        }
-    }
-    return result;
+interface SavedWallpaperPlaylist {
+    name: string;
+    items: unknown[];
+}
+
+function savedPlaylists(root: any, user: string): SavedWallpaperPlaylist[] {
+    const lists: unknown = root?.[user]?.general?.playlists;
+    if (!Array.isArray(lists)) { return []; }
+    return lists.filter((list): list is SavedWallpaperPlaylist =>
+        typeof list?.name === 'string' && !!list.name.trim() && Array.isArray(list.items));
+}
+
+function readUserPlaylist(root: any, user: string, name?: string): string[] {
+    const lists = savedPlaylists(root, user);
+    const selected = name === undefined ? lists[0] : lists.find(list => list.name === name);
+    return (selected?.items || []).filter((item): item is string =>
+        typeof item === 'string' && !!item.trim()).map(item => item.trim());
+}
+
+export function readWallpaperPlaylistSelection(configPath: string, storedUser = '', preferred = '') {
+    const root = readJson(configPath);
+    return selectWallpaperPlaylist(root, configPath, storedUser, preferred);
+}
+
+function selectWallpaperPlaylist(root: any, configPath: string, storedUser: string, preferred: string) {
+    const user = findActiveWallpaperUser(root, configPath, storedUser)?.user || '';
+    const names = [...new Set(savedPlaylists(root, user).map(list => list.name))];
+    return { user, names, name: names.includes(preferred) ? preferred : (names[0] || '') };
 }
 
 /** Seed webview permissions from playlist paths only; do not scan project metadata. */
-export function readWallpaperResourceDirectories(configPath: string, storedUser = ''): string[] {
+export function readWallpaperResourceDirectories(configPath: string, storedUser = '', preferred = ''): string[] {
     try {
-        const user = resolveActiveWallpaperUser(configPath, storedUser)?.user;
-        if (!user) { return []; }
         const root = readJson(configPath);
-        return [...new Set(readUserPlaylist(root, user).map(value => {
-            const resolved = path.resolve(value);
+        const { user, name } = selectWallpaperPlaylist(root, configPath, storedUser, preferred);
+        if (!name) { return []; }
+        return [...new Set(readUserPlaylist(root, user, name).map(value => {
+            const resolved = path.resolve(path.dirname(configPath), value);
             // New subscriptions in the selected Wallpaper Engine workshop must
             // not force the already-open Studio page to reload its permissions.
             const workshop = /^(.*[\\/]workshop[\\/]content[\\/]431960)(?:[\\/]|$)/i.exec(resolved);
@@ -140,6 +156,10 @@ export function resolveActiveWallpaperUser(
     } catch {
         return undefined;
     }
+    return findActiveWallpaperUser(root, configPath, stored);
+}
+
+function findActiveWallpaperUser(root: any, configPath: string, stored?: string): ActiveWallpaperUser | undefined {
     const users = listWallpaperUsers(root);
     if (!users.length) { return undefined; }
     const find = (name: string): string => {
@@ -163,8 +183,8 @@ export function resolveActiveWallpaperUser(
     }
 
     const realUsers = users.filter(user => !DEFAULT_USER_PATTERN.test(user));
-    const nonEmpty = realUsers.filter(user => readUserPlaylist(root, user).length > 0);
-    if (nonEmpty.length) { return { user: nonEmpty[0], source: 'playlist' }; }
+    const owner = realUsers.find(user => savedPlaylists(root, user).length > 0);
+    if (owner) { return { user: owner, source: 'playlist' }; }
     if (realUsers.length) { return { user: realUsers[0], source: 'first' }; }
     return undefined;
 }
@@ -526,24 +546,19 @@ export function hasWallpaperConfig(configPath?: string): boolean {
  * 读取播放列表。
  *
  * @param user 指定后只读该用户节点的播放列表（当前正在运行的用户）。
- *             不传则退回「所有用户合并」的旧行为。
+ *             不传时自动识别 Wallpaper Engine 用户。
  */
 export function readWallpaperPlaylist(
     configPath: string,
     removed: string[] = [],
     user?: string,
-    onProgress?: (loaded: number, total: number) => void
+    onProgress?: (loaded: number, total: number) => void,
+    playlistName?: string
 ): WallpaperEntry[] {
     const root = readJson(configPath);
-    const users = listWallpaperUsers(root);
-    const owner = user ? users.find(item => item === user) : undefined;
-    // 指定了用户但 config.json 里已经没有这个节点：说明账号被换掉/删除了，
-    // 不能偷偷退回全量列表，否则又会随机到别人的壁纸。
-    if (user && !owner) { return []; }
-    const targets = owner ? [owner] : users;
+    const owner = user ?? findActiveWallpaperUser(root, configPath)?.user ?? '';
     const removedKeys = new Set(removed.map(normalize));
-    const paths = targets
-        .flatMap(item => readUserPlaylist(root, item))
+    const paths = readUserPlaylist(root, owner, playlistName)
         .map(item => resolvePackagePath(item, configPath, root));
     onProgress?.(0, paths.length);
     const entries: WallpaperEntry[] = [];
@@ -607,22 +622,19 @@ export async function readWallpaperPlaylistAsync(
     removed: string[] = [],
     user?: string,
     onProgress?: (loaded: number, total: number) => void,
-    force = false
+    force = false,
+    playlistName?: string
 ): Promise<WallpaperEntry[]> {
-    const snapshotKey = playlistSnapshotKey(configPath, user, removed);
+    const snapshotKey = playlistSnapshotKey(configPath, user, removed, playlistName);
     if (!force) {
         const cached = readPlaylistSnapshot(snapshotKey);
         if (cached) { onProgress?.(cached.length, cached.length); return cached; }
     }
     const started = playlistSnapshotGeneration();
     const root = readJson(configPath);
-    const users = listWallpaperUsers(root);
-    const owner = user ? users.find(item => item === user) : undefined;
-    if (user && !owner) { return []; }
-    const targets = owner ? [owner] : users;
+    const owner = user ?? findActiveWallpaperUser(root, configPath)?.user ?? '';
     const removedKeys = new Set(removed.map(normalize));
-    const paths = targets
-        .flatMap(item => readUserPlaylist(root, item))
+    const paths = readUserPlaylist(root, owner, playlistName)
         .map(item => resolvePackagePath(item, configPath, root));
     const dependencies = playlistDependencies(paths);
     const entries: WallpaperEntry[] = [];
@@ -660,7 +672,7 @@ export async function readWallpaperPlaylistAsync(
         seen.add(key);
         return true;
     });
-    if (snapshotKey === playlistSnapshotKey(configPath, user, removed)) {
+    if (snapshotKey === playlistSnapshotKey(configPath, user, removed, playlistName)) {
         writePlaylistSnapshot(snapshotKey, result, dependencies, started);
     }
     return result;
@@ -671,17 +683,11 @@ export function readRemovedWallpapers(globalState: { get<T>(key: string, default
 }
 
 interface WallpaperPlaylistCache {
-    configPath: string;
-    user: string;
-    removedKey: string;
+    key: string;
     entries: WallpaperEntry[];
 }
 
 let playlistCache: WallpaperPlaylistCache | undefined;
-
-function removedKeyOf(removed: string[]): string {
-    return removed.map(normalize).sort().join('\n');
-}
 
 /**
  * 记住最近一次完整解析的结果。
@@ -693,12 +699,11 @@ export function rememberWallpaperPlaylist(
     configPath: string,
     removed: string[],
     user: string | undefined,
-    entries: WallpaperEntry[]
+    entries: WallpaperEntry[],
+    playlistName?: string
 ): void {
     playlistCache = {
-        configPath: normalize(configPath),
-        user: user || '',
-        removedKey: removedKeyOf(removed),
+        key: playlistSnapshotKey(configPath, user, removed, playlistName),
         entries
     };
 }
@@ -710,13 +715,11 @@ export function forgetWallpaperPlaylist(): void {
 export function readCachedWallpaperPlaylist(
     configPath: string,
     removed: string[] = [],
-    user?: string
+    user?: string,
+    playlistName?: string
 ): WallpaperEntry[] | undefined {
-    if (!playlistCache) { return undefined; }
-    if (playlistCache.configPath !== normalize(configPath)) { return undefined; }
-    if (playlistCache.user !== (user || '')) { return undefined; }
-    if (playlistCache.removedKey !== removedKeyOf(removed)) { return undefined; }
-    return playlistCache.entries;
+    return playlistCache?.key === playlistSnapshotKey(configPath, user, removed, playlistName)
+        ? playlistCache.entries : undefined;
 }
 
 export function removeWallpaper(

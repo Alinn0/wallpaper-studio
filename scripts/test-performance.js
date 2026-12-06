@@ -90,21 +90,14 @@ async function main() {
         vm.runInNewContext(SCENE_CONTINUITY_JS, box);
         const config = { url: 'scene-A.pkg', properties: { speed: 1 }, opacity: 0.2, blur: 0, blendMode: 'lighten' };
         const poster = 'data:image/jpeg;base64,YQ==';
-        box.saveWallpaperPoster(target, 'workspace-A.css', config, poster);
-        box.showWallpaperPoster(target, 'workspace-B.css', config);
-        assert.equal(nodes.length, 0, 'another workspace must never show this poster');
-        box.showWallpaperPoster(target, 'workspace-A.css', { ...config, properties: { speed: 2 } });
-        assert.equal(nodes.length, 0, 'changed scene properties invalidate the cached frame');
-        box.showWallpaperPoster(target, 'workspace-A.css?t=1', config);
-        assert.equal(nodes.length, 1);
+        assert.equal(box.showWallpaperPoster, undefined, 'startup posters are permanently disabled');
+        assert.equal(box.saveWallpaperPoster, undefined, 'startup posters are never cached');
         box.clearWallpaperPoster(target);
         assert.equal(nodes.length, 0);
-        for (let i = 0; i < 15; i++) box.saveWallpaperPoster(target, `workspace-${i}.css`, config, poster);
-        assert.ok(target.__wallpaperStudioPosters.length <= 8);
-        assert.equal(records.size, 0, 'poster cache must never persist in the browser profile');
+        assert.equal(records.size, 0);
         for (let i = 0; i < 100; i++) box.recordWallpaperTiming(target, 'test', i);
         assert.equal(target.__wallpaperStudioPerformance.samples.length, 80);
-        console.log('PASS workspace poster identity, bounded storage and timing samples');
+        console.log('PASS no startup poster rendering/storage and bounded timing samples');
     }
     {
         const events = [], messages = [], handlers = {}, mounts = [];
@@ -119,6 +112,7 @@ async function main() {
         const documentHandlers = {};
         document.addEventListener = (type, fn) => { documentHandlers[type] = fn; };
         let active = 0, maximum = 0;
+        let rejectMount;
         const parent = { postMessage: message => messages.push(message) };
         const timers = new Set();
         const schedule = (fn, ms) => { const id = setTimeout(() => { timers.delete(id); fn(); }, ms); timers.add(id); return id; };
@@ -126,12 +120,28 @@ async function main() {
             setTimeout: schedule, clearTimeout: id => { clearTimeout(id); timers.delete(id); },
             requestAnimationFrame: fn => schedule(() => fn(performance.now()), 1), cancelAnimationFrame: clearTimeout,
             addEventListener: (type, fn) => { handlers[type] = fn; }, matchMedia: () => ({ matches: false }),
-            WebWallGL: { bytesSource: () => ({}), mount: async (host, options) => {
+            WebWallGL: { bytesSource: (_bytes, _project, key) => key, mount: async (host, options) => {
                 active++; maximum = Math.max(maximum, active); events.push('mount'); mounts.push(options);
                 let destroyed = false;
-                return { setFps(value) { events.push('fps:' + value); }, setCoverAlign() {}, setFit() {}, pushPointer() {}, setProperties() {},
+                const instance = { setFps(value) { events.push('fps:' + value); }, setCoverAlign() {}, setFit() {}, pushPointer() {}, setProperties() {},
                     pause() { events.push('pause'); }, resume() { events.push('resume'); },
-                    destroy() { if (!destroyed) { destroyed = true; active--; events.push('destroy'); } } };
+                    destroy(options) {
+                        assert.equal(options.releasePkgCache, true);
+                        assert.equal(destroyed, false, 'destroy each renderer only once');
+                        destroyed = true; active--; events.push('destroy');
+                    } };
+                if (options.source.endsWith(':timeout')) {
+                    return new Promise((_resolve, reject) => {
+                        rejectMount = () => {
+                            rejectMount = undefined;
+                            reject(Object.assign(Error('first frame timed out'), { instance }));
+                        };
+                    });
+                }
+                if (options.source.endsWith(':broken')) {
+                    instance.setCoverAlign = () => { throw Error('view setup failed'); };
+                }
+                return instance;
             } }
         };
         box.window = box;
@@ -159,6 +169,11 @@ async function main() {
             assert.ok(events.includes('fps:15'));
             document.hidden = true; documentHandlers.visibilitychange(); assert.ok(events.includes('pause'));
             document.hidden = false; documentHandlers.visibilitychange(); assert.ok(events.includes('resume'));
+            events.length = 0; handlers.focus(); assert.ok(events.includes('resume'), 'focus recovers a paused scene');
+            events.length = 0; document.hidden = true; handlers.pageshow(); assert.ok(!events.includes('resume'), 'hidden scene stays paused');
+            document.hidden = false; handlers.pageshow();
+            mounts[1].onError(Error('late GPU failure'));
+            assert.ok(messages.some(m => m.type === 'scene-error' && m.message === 'late GPU failure'), 'late render errors reach host');
             assert.ok(messages.find(message => message.token === 'second' && message.type === 'scene-ready').mountMs >= 0);
             send({ type: 'dispose', token: 'second' });
             assert.equal(active, 0); assert.equal(nodes.length, 0);
@@ -167,6 +182,24 @@ async function main() {
             assert.equal(mounts.at(-1).fps, 24);
             send({ type: 'dispose', token: 'preview' });
             console.log('PASS poster-before-destroy, actual-ready handoff, one GPU scene and preview FPS');
+
+            for (const token of ['timeout-1', 'timeout-2', 'superseded']) {
+                send({ type: 'load', token, bytes: new ArrayBuffer(2), key: 'timeout' });
+                await waitFor(() => !!rejectMount);
+                if (token === 'superseded') send({ type: 'cancel-load', token });
+                rejectMount();
+                await waitFor(() => active === 0);
+                assert.equal(messages.some(message => message.type === 'scene-error' && message.token === token), token !== 'superseded');
+            }
+            send({ type: 'load', token: 'broken', bytes: new ArrayBuffer(2), key: 'broken' });
+            await waitFor(() => messages.some(message => message.type === 'scene-error' && message.token === 'broken'));
+            assert.equal(active, 0, 'also destroy an instance that fails during setup after mount');
+            send({ type: 'load', token: 'recovered', bytes: new ArrayBuffer(2), key: 'A' });
+            await waitFor(() => messages.some(message => message.type === 'scene-ready' && message.token === 'recovered'));
+            assert.equal(maximum, 1);
+            send({ type: 'dispose', token: 'recovered' });
+            assert.equal(active, 0);
+            console.log('PASS failed mounts release GPU scenes and package caches before the next load');
         } finally { timers.forEach(clearTimeout); }
     }
     {
@@ -174,13 +207,13 @@ async function main() {
             vscode: { env: { appRoot: 'C:/virtual', uiKind: 1 }, UIKind: { Desktop: 1, Web: 2 },
                 Uri: { file: value => ({ with: () => ({ toString: () => 'vscode-file://vscode-app/' + value }) }) } },
             './windowBackground': { isPerWindowEnabled: () => true }, './global': {},
-            './settingsStore': { SETTINGS_DIR: process.env.WALLPAPER_STUDIO_DATA_DIR }, './SudoPromptHelper': {}
+            './settingsStore': { SETTINGS_DIR: process.env.WALLPAPER_STUDIO_DATA_DIR }, './SudoPromptHelper': {}, './runtimeStore': { readRuntimeState: () => ({ workspacePaths: {} }) }
         };
         const { FileDom } = loadCjs('out/FileDom.js', stubs);
         const loader = Object.create(FileDom.prototype).getLoaderJs();
         new vm.Script(loader.replace(/import\.meta\.url/g, "'file:///workbench/js-wallpaper-studio.js'"));
         const ast = ts.createSourceFile('loader.js', loader, ts.ScriptTarget.ES2020, true, ts.ScriptKind.JS);
-        const names = new Set(['disposeScene', 'attachScenePointer', 'detachScenePointer', 'queueScenePointer', 'loadScenePackage', 'applyScene']);
+        const names = new Set(['disposeScene', 'attachScenePointer', 'detachScenePointer', 'queueScenePointer', 'sendScenePackage', 'loadScenePackage', 'applyScene']);
         const parts = [];
         const visit = node => { if (ts.isFunctionDeclaration(node) && names.has(node.name?.text)) parts.push(node.getText(ast)); ts.forEachChild(node, visit); };
         visit(ast); assert.equal(parts.length, names.size);
@@ -192,6 +225,8 @@ async function main() {
         document.createElement = tag => {
             const node = create(tag);
             if (tag === 'iframe') {
+                node.addEventListener = () => {};
+                node.removeEventListener = () => {};
                 node.isConnected = true;
                 node.contentWindow = { postMessage: message => sent.push(message) };
                 node.getBoundingClientRect = () => ({ left: 0, top: 0, width: 1280, height: 720 });

@@ -37,6 +37,7 @@ export type WebviewMessage =
     | { type: 'setGlobalState'; key: string; value: unknown }
     | { type: 'setSourceMode'; mode: 'file' | 'folder' | 'wallpaper' }
     | { type: 'selectWallpaperConfig' }
+    | { type: 'selectWallpaperPlaylist'; name: string }
     | { type: 'reloadWallpaperConfig' }
     | { type: 'randomWallpaper' }
     | { type: 'previousWallpaper' }
@@ -75,6 +76,7 @@ export function isWebviewMessage(value: unknown): value is WebviewMessage {
             return typeof value.maxFps === 'number' && Number.isFinite(value.maxFps)
                 && value.maxFps > 0 && typeof value.overwrite === 'boolean';
         case 'setSourceMode': return mode();
+        case 'selectWallpaperPlaylist': return text('name');
         case 'useWallpaper': case 'removeWallpaper': case 'revealInExplorer': return text('path');
         case 'setWallpaperPinned': return text('path') && typeof value.pinned === 'boolean';
         case 'removePlaylistItem': return text('path') && mode();

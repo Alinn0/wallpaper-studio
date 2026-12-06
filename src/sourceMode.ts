@@ -3,12 +3,13 @@ import { mutateState } from './stateMutation';
 import * as path from 'path';
 import {
     DEFAULT_WALLPAPER_CONFIG,
+    WALLPAPER_PLAYLIST_KEY,
     WALLPAPER_USER_KEY,
     hasWallpaperConfig,
     readCachedWallpaperPlaylist,
     readRemovedWallpapers,
     readWallpaperPlaylist,
-    resolveActiveWallpaperUser
+    readWallpaperPlaylistSelection
 } from './wallpaperEngine';
 import { getContext } from './global';
 import { getAppConfig } from './settingsStore';
@@ -85,14 +86,16 @@ export function getWallpaperCandidates(): string[] {
             DEFAULT_WALLPAPER_CONFIG
         );
         if (!hasWallpaperConfig(configPath)) { return []; }
-        const active = resolveActiveWallpaperUser(
+        const { user, name } = readWallpaperPlaylistSelection(
             configPath,
-            context.globalState.get<string>(WALLPAPER_USER_KEY, '')
+            context.globalState.get<string>(WALLPAPER_USER_KEY, ''),
+            context.globalState.get<string>(WALLPAPER_PLAYLIST_KEY, '')
         );
+        if (!name) { return []; }
         const removed = readRemovedWallpapers(context.globalState);
         // 面板加载过完整列表就直接用缓存，避免为了拿候选路径再同步解析一遍。
-        const entries = readCachedWallpaperPlaylist(configPath, removed, active?.user)
-            ?? readWallpaperPlaylist(configPath, removed, active?.user);
+        const entries = readCachedWallpaperPlaylist(configPath, removed, user, name)
+            ?? readWallpaperPlaylist(configPath, removed, user, undefined, name);
         return entries
             .filter(entry => entry.active && fs.existsSync(entry.path))
             .map(entry => entry.path);

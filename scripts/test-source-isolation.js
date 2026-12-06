@@ -41,11 +41,7 @@ const configPath = path.join(tempRoot, 'config.json');
 fs.writeFileSync(configPath, JSON.stringify({
     Tester: {
         general: {
-            wallpaperconfig: {
-                selectedwallpapers: {
-                    Monitor0: { playlist: { items: [sceneA, sceneB] } }
-                }
-            }
+            playlists: [{ name: '1', items: [sceneA, sceneB] }, { name: '2', items: [sceneB] }]
         }
     }
 }), 'utf8');
@@ -221,33 +217,37 @@ reset();
 globalState.set('wallpaperStudioSourceMode', 'wallpaper');
 const wallpaperEngine = require('../out/wallpaperEngine');
 const activeUser = (wallpaperEngine.resolveActiveWallpaperUser(configPath) || {}).user;
+const playlistName = '1';
 wallpaperEngine.forgetWallpaperPlaylist();
 const parsedEntries = wallpaperEngine.readWallpaperPlaylist(configPath, [], activeUser);
-wallpaperEngine.rememberWallpaperPlaylist(configPath, [], activeUser, parsedEntries);
+wallpaperEngine.rememberWallpaperPlaylist(configPath, [], activeUser, parsedEntries, playlistName);
 check(
     '条件一致时缓存命中同一份列表',
-    wallpaperEngine.readCachedWallpaperPlaylist(configPath, [], activeUser) === parsedEntries
+    wallpaperEngine.readCachedWallpaperPlaylist(configPath, [], activeUser, playlistName) === parsedEntries
 );
 check(
     '移除列表变化后缓存失效',
-    wallpaperEngine.readCachedWallpaperPlaylist(configPath, [sceneA], activeUser) === undefined
+    wallpaperEngine.readCachedWallpaperPlaylist(configPath, [sceneA], activeUser, playlistName) === undefined
 );
 check(
     '用户变化后缓存失效',
-    wallpaperEngine.readCachedWallpaperPlaylist(configPath, [], 'Other') === undefined
+    wallpaperEngine.readCachedWallpaperPlaylist(configPath, [], 'Other', playlistName) === undefined
 );
 // 只缓存一个项目：候选查询若仍走缓存，结果必然只有这一项。
-wallpaperEngine.rememberWallpaperPlaylist(configPath, [], activeUser, parsedEntries.filter(entry => entry.path === sceneA));
+wallpaperEngine.rememberWallpaperPlaylist(configPath, [], activeUser, parsedEntries.filter(entry => entry.path === sceneA), playlistName);
 const cachedCandidates = sourceMode.getCandidatesForMode();
 check(
     '候选查询复用缓存而不是重新解析',
     names(cachedCandidates).join(',') === 'scene-a.pkg',
     names(cachedCandidates).join(',')
 );
+globalState.set(wallpaperEngine.WALLPAPER_PLAYLIST_KEY, '2');
+check('切换已保存列表后候选项随列表变化', names(sourceMode.getCandidatesForMode()).join(',') === 'scene-b.pkg');
+globalState.delete(wallpaperEngine.WALLPAPER_PLAYLIST_KEY);
 wallpaperEngine.forgetWallpaperPlaylist();
 check(
     'forget 后缓存被清空',
-    wallpaperEngine.readCachedWallpaperPlaylist(configPath, [], activeUser) === undefined
+    wallpaperEngine.readCachedWallpaperPlaylist(configPath, [], activeUser, playlistName) === undefined
 );
 reset();
 globalState.set('wallpaperStudioSourceMode', 'wallpaper');

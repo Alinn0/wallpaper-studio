@@ -41,6 +41,8 @@ export interface StudioState {
     folderImages: Array<{ path: string; display: string; name: string; properties?: WallpaperProperty[] }>;
     folderImagesTotal: number;
     wallpaperConfigPath: string;
+    wallpaperPlaylistNames: string[];
+    wallpaperPlaylistName: string;
     wallpaperConfigEnabled: boolean;
     /** 播放列表为空时的具体原因（只在 wallpaper 模式有值）。 */
     wallpaperNotice?: string;
@@ -118,6 +120,8 @@ export const state = reactive<StudioState>({
     folderImages: [],
     folderImagesTotal: 0,
     wallpaperConfigPath: '',
+    wallpaperPlaylistNames: [],
+    wallpaperPlaylistName: '',
     wallpaperConfigEnabled: false,
     wallpaperNotice: '',
     wallpaperLoading: false,

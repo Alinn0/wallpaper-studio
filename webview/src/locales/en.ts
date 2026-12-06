@@ -23,6 +23,7 @@ export default {
     localGallery:      'Local Gallery',
     wallpaperList:     'Wallpaper List',
     wallpaperPlaylist: 'Wallpaper Engine playlist',
+    selectSavedWallpaperPlaylist: 'Select a saved playlist',
     selectWallpaperConfig: 'Select config.json',
     reloadWallpaperConfig: 'Reload',
     reloadWallpaperConfigHint: 'Re-parse the playlist in the current config.json (the file is not modified)',

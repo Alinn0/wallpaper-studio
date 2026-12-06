@@ -36,8 +36,6 @@ export async function activate(context: ExtensionContext) {
 	context = await createSharedLibraryContext(context);
 	setContext(context);
 	context.subscriptions.push({ dispose: disposeSceneTransport });
-	await migrateLegacyThumbnails(context.globalStorageUri?.fsPath).catch(error =>
-		console.warn('[WallpaperStudio] Legacy thumbnail migration skipped:', error));
 	context.subscriptions.push(startSettingsSync());
 	context.subscriptions.push(startRuntimeSync(), startWorkspacePresence(getWorkspaceCssToken));
 	context.subscriptions.push(startDisplayRequestSync(() => PickList.resumeDeferredAppearance()));
@@ -49,8 +47,6 @@ export async function activate(context: ExtensionContext) {
 	}));
 	void (async () => {
 		await ensureWorkspaceRecord();
-		await clearLegacyImageRecords();
-		await pruneOrphanedWorkspaceRecords();
 	})().catch(error => {
 		console.warn('[WallpaperStudio] Failed to initialize workspace background state:', error);
 	});
@@ -65,7 +61,7 @@ export async function activate(context: ExtensionContext) {
 	// 创建底部按钮 - 粒子效果配置
 	
 	// 异步检查 VSCode 版本变化，不阻塞启动
-	checkVSCodeVersionChanged(context).then(async isChanged => {
+	const startupApply = checkVSCodeVersionChanged(context).then(async isChanged => {
 		if (!isChanged) {
 			const staged = getStagedImagePath();
 			if (staged) {
@@ -115,7 +111,7 @@ export async function activate(context: ExtensionContext) {
 					// Only the first window without any persisted background gets
 					// an initial random wallpaper. Existing window/workspace/global
 					// records are restored above and are never randomized on startup.
-					void PickList.initializeBackground().catch(error =>
+					await PickList.initializeBackground().catch(error =>
 						console.warn('[WallpaperStudio] Initial background skipped:', error));
 				}
 			}
@@ -126,9 +122,6 @@ export async function activate(context: ExtensionContext) {
 
 	// 启动自动更换任务
 	PickList.startAutoRandomTask();
-
-	// 回收历史窗口会话遗留的 CSS 文件，不阻塞启动
-	void collectStaleWindowCssFiles();
 
 	// 收敛在线图片缓存目录：无扩展名在线源每次换图都会新增缓存文件，长期自动换图
 	// 会让 images/ 无限增长（#233）。启动时清一次超过上限的最旧文件，不阻塞启动。
@@ -183,10 +176,34 @@ export async function activate(context: ExtensionContext) {
 
 	// New Vue-powered Studio webview (primary configuration UI)
 	const studioViewProvider = new StudioViewProvider(context);
-	// 扩展激活即预热面板数据（播放列表、当前壁纸属性、缩略图索引），
-	// 用户点开视图时能立刻看到语言/当前壁纸/设置，不必再等一轮 IO。
-	// 缩略图本身仍按需懒加载，这里只读索引。
-	void studioViewProvider.prewarm();
+	// Background restoration has priority over optional disk maintenance.
+	// A fallback also covers a pending version prompt or a failed first frame.
+	let maintenanceStarted = false;
+	let disposed = false;
+	let maintenanceTimer: ReturnType<typeof setTimeout>;
+	const runMaintenance = async () => {
+		if (disposed || maintenanceStarted) { return; }
+		maintenanceStarted = true;
+		const tasks = [
+			() => studioViewProvider.prewarm(),
+			() => migrateLegacyThumbnails(context.globalStorageUri?.fsPath),
+			() => clearLegacyImageRecords(),
+			() => pruneOrphanedWorkspaceRecords(),
+			() => collectStaleWindowCssFiles(),
+		];
+		for (const task of tasks) {
+			if (disposed) { return; }
+			try { await task(); }
+			catch (error) { console.warn('[WallpaperStudio] Startup maintenance skipped:', error); }
+		}
+	};
+	maintenanceTimer = setTimeout(() => { void runMaintenance(); }, 30000);
+	void startupApply.then(() => {
+		if (disposed || maintenanceStarted) { return; }
+		clearTimeout(maintenanceTimer);
+		maintenanceTimer = setTimeout(() => { void runMaintenance(); }, 1500);
+	});
+	context.subscriptions.push({ dispose: () => { disposed = true; clearTimeout(maintenanceTimer); } });
 	context.subscriptions.push(window.registerWebviewViewProvider(
 		StudioViewProvider.viewType,
 		studioViewProvider,

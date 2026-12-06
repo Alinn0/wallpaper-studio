@@ -45,8 +45,8 @@ function git(args) {
 }
 
 function checkGit() {
-    if (git(['status', '--porcelain'])) {
-        throw new Error('存在未提交的文件。请先在 VS Code 源代码管理中检查并提交本次要发布的代码，再运行任务；尚未发布或递增版本。');
+    if (git(['diff', '--name-only', '--diff-filter=U'])) {
+        throw new Error('存在未解决的 Git 冲突，请先解决冲突再运行任务；尚未提交、发布或递增版本。');
     }
     git(['var', 'GIT_AUTHOR_IDENT']);
     git(['var', 'GIT_COMMITTER_IDENT']);
@@ -66,6 +66,22 @@ function checkGit() {
     }
     console.log(`发布后将推送到 ${remote}/${ref.slice('refs/heads/'.length)}。`);
     return { remote, ref };
+}
+
+function commitCodeChanges() {
+    if (!git(['status', '--porcelain', '--untracked-files=all'])) {
+        console.log('没有待提交的代码改动，继续发布。');
+        return;
+    }
+    console.log('正在自动提交工作区所有未被 Git 忽略的改动（包括新增、修改和删除的文件）……');
+    git(['add', '--all', '--', '.']);
+    if (git(['diff', '--cached', '--name-only'])) {
+        git(['commit', '-m', `chore: prepare release after v${manifest.version}`]);
+        console.log('代码改动已提交到本地；后续发布失败时该提交会保留。');
+    }
+    if (git(['status', '--porcelain', '--untracked-files=all'])) {
+        throw new Error('自动提交后仍有未提交改动，请检查子模块或提交钩子产生的修改。已停止，尚未发布或递增版本。');
+    }
 }
 
 try {
@@ -88,6 +104,7 @@ try {
         throw new Error('授权验证未通过。已停止，未编译、递增版本或发布。');
     }
     if (!authOnly) {
+        commitCodeChanges();
         console.log(`开始编译并发布：${manifest.publisher}.${manifest.name}（当前 ${manifest.version}，自动递增 patch）。`);
         // vsce runs vscode:prepublish before bumping the version and uploading.
         if (run(['publish', 'patch', '--no-git-tag-version']).status !== 0) {

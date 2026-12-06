@@ -14,8 +14,8 @@ function stamp(target: string): string {
     } catch { return 'missing'; }
 }
 
-export function playlistSnapshotKey(config: string, user: string | undefined, removed: string[]): string {
-    return JSON.stringify([path.resolve(config), stamp(config), user || '', [...removed].sort()]);
+export function playlistSnapshotKey(config: string, user: string | undefined, removed: string[], playlistName?: string): string {
+    return JSON.stringify([path.resolve(config), stamp(config), user || '', [...removed].sort(), playlistName ?? null]);
 }
 
 export function playlistDependencies(paths: string[]): Array<[string, string]> {

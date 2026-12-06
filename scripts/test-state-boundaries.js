@@ -32,7 +32,7 @@ async function main() {
         fs.mkdirSync(wb, { recursive: true });
         const { FileDom } = load('out/FileDom.js', {
             vscode: { env: { appRoot, uiKind: 1 }, UIKind: { Desktop: 1, Web: 2 }, window: { showErrorMessage: async () => {} } },
-            os: { ...os, tmpdir: () => scratch }, './global': {}, './windowBackground': {}, './SudoPromptHelper': {}
+            os: { ...os, tmpdir: () => scratch }, './global': {}, './windowBackground': {}, './SudoPromptHelper': {}, './runtimeStore': { readRuntimeState: () => ({ workspacePaths: {} }) }
         });
         let current = true, releaseCopy, started;
         const began = new Promise(resolve => started = resolve);
@@ -158,7 +158,7 @@ async function main() {
         const defaults = load('out/settingsStore.js', { vscode: { EventEmitter: Emitter } }).DEFAULT_SETTINGS;
         const { FileDom } = load('out/FileDom.js', {
             vscode: { env: { appRoot: path.join(scratch, 'opacity-app'), uiKind: 1 }, UIKind: { Desktop: 1, Web: 2 } },
-            './global': {}, './windowBackground': {}, './SudoPromptHelper': {}
+            './global': {}, './windowBackground': {}, './SudoPromptHelper': {}, './runtimeStore': { readRuntimeState: () => ({ workspacePaths: {} }) }
         });
         const object = Object.create(FileDom.prototype);
         Object.assign(object, { imageOpacity: defaults.opacity, sizeModel: 'cover', imagePath: 'sample.png',

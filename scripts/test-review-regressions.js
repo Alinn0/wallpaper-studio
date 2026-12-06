@@ -217,7 +217,8 @@ async function main() {
         const gs = { get: (key, fallback) => key === 'wallpaperStudioRecentImages' ? history
             : key === 'wallpaperStudioWallpaperUser' ? 'user' : fallback, update: async () => {} };
         const engine = { WALLPAPER_USER_KEY: 'wallpaperStudioWallpaperUser',
-            resolveActiveWallpaperUser: () => ({ user: 'user' }), clearWallpaperProjectCache() {}, forgetWallpaperPlaylist() {},
+            readWallpaperPlaylistSelection: () => ({ user: 'user', names: ['1'], name: '1' }),
+            clearWallpaperProjectCache() {}, forgetWallpaperPlaylist() {},
             readRemovedWallpapers: () => [], readWallpaperPlaylistAsync: key => new Promise(resolve => pending.set(key, resolve)),
             rememberWallpaperPlaylist: (config, removed, user, entries) => cache.push({ config, paths: entries.map(entry => entry.path) }) };
         const stubs = { fs: { existsSync: () => true }, vscode: { commands: { executeCommand: async (...args) => commands.push(args) } },
@@ -272,7 +273,7 @@ async function main() {
         await engine.setWallpaperProperty(gs, 'C:/pics/a.png', 'wallpaperstudio_pan_x', 0);
         const { FileDom } = load('out/FileDom.js', {
             vscode: { env: { appRoot: 'C:/virtual', uiKind: 1 }, UIKind: { Desktop: 1, Web: 2 } },
-            './global': { getContext: () => ({ globalState: gs }) }, './windowBackground': {}, './SudoPromptHelper': {},
+            './global': { getContext: () => ({ globalState: gs }) }, './windowBackground': {}, './SudoPromptHelper': {}, './runtimeStore': { readRuntimeState: () => ({ workspacePaths: {} }) },
             './settingsStore': { SETTINGS_DIR: process.env.WALLPAPER_STUDIO_DATA_DIR }
         });
         const object = Object.create(FileDom.prototype);
@@ -296,7 +297,8 @@ async function main() {
             vscode: { env: { appRoot: 'C:/virtual', uiKind: 1 }, UIKind: { Desktop: 1, Web: 2 } },
             './global': {}, './windowBackground': {}, './settingsStore': { SETTINGS_DIR: process.env.WALLPAPER_STUDIO_DATA_DIR },
             'fs-extra': { writeFile: async () => { throw Object.assign(Error('denied'), { code: 'EPERM' }); } },
-            './SudoPromptHelper': { SudoPromptHelper: { exec: async command => commands.push(command) } }
+            './SudoPromptHelper': { SudoPromptHelper: { exec: async command => commands.push(command) } },
+            './runtimeStore': { readRuntimeState: () => ({ workspacePaths: {} }) }
         });
         const object = Object.create(FileDom.prototype);
         object.silent = true;
@@ -326,7 +328,7 @@ async function main() {
                 Uri: { file: file => ({ with: () => ({ toString: () => 'vscode-file://vscode-app' + file.replace(/\\/g, '/') }) }) }
             },
             './global': { getContext: () => ({ extensionPath: path.resolve('.') }) },
-            './windowBackground': {}, './SudoPromptHelper': {},
+            './windowBackground': {}, './SudoPromptHelper': {}, './runtimeStore': { readRuntimeState: () => ({ workspacePaths: {} }) },
             './settingsStore': { SETTINGS_DIR: process.env.WALLPAPER_STUDIO_DATA_DIR }
         });
         const object = Object.create(FileDom.prototype);
@@ -361,7 +363,7 @@ async function main() {
                 asExternalUri: async uri => { forwarded.push(uri.value); return {
                     scheme: 'https', with: ({ scheme }) => ({ toString: () => scheme + '://forwarded.example/proxy/capability' })
                 }; } }, UIKind: { Desktop: 1, Web: 2 }, Uri: { parse: value => ({ value }) } },
-            './global': {}, './windowBackground': {}, './SudoPromptHelper': {},
+            './global': {}, './windowBackground': {}, './SudoPromptHelper': {}, './runtimeStore': { readRuntimeState: () => ({ workspacePaths: {} }) },
             './sceneTransport': { registerWallpaperAsset: async (_key, read) => {
                 assert.equal((await read()).toString(), 'test media'); return 'ws://127.0.0.1:3456/capability';
             } }

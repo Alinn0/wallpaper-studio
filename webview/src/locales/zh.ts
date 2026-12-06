@@ -23,6 +23,7 @@ export default {
     localGallery:      '本地图库',
     wallpaperList:     '壁纸列表',
     wallpaperPlaylist: 'Wallpaper Engine 壁纸列表',
+    selectSavedWallpaperPlaylist: '选择已保存的播放列表',
     selectWallpaperConfig: '选择 config.json',
     reloadWallpaperConfig: '重新读取',
     reloadWallpaperConfigHint: '重新解析当前 config.json 里的播放列表（不会改配置文件）',

@@ -86,6 +86,7 @@ async function main() {
     const script = gallerySource.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1];
     const videoWrites = [], observedVideos = [];
     let intersect;
+    const galleryState = { sourceMode: 'wallpaper', wallpaperLoading: true, wallpaperLoaded: 7, wallpaperTotal: 12, wallpaperLoadedOnce: false, wallpaperNotice: '' };
     const gallery = load(galleryFile, {
         vue: { computed: fn => ({ get value() { return fn(); } }), reactive: v => v, ref: v => ({ value: v }),
             watch() {}, onMounted() {}, onUpdated() {}, onUnmounted() {}, nextTick: fn => Promise.resolve().then(fn) },
@@ -93,7 +94,7 @@ async function main() {
         '../composables/useI18n': { useI18n: () => ({ t: key => key === 'wallpaperPlaylistLoading' ? '已加载 {loaded}/{total}' : key }) },
         '../composables/useBridge': { useBridge: () => ({}) },
         '../composables/useScenePreview': { useScenePreview: () => ({}) },
-        '../composables/useStore': { config: {}, state: { sourceMode: 'wallpaper', wallpaperLoading: true, wallpaperLoaded: 7, wallpaperTotal: 12 } },
+        '../composables/useStore': { config: {}, state: galleryState },
         '../constants': { ActionType: {} }, '../utils/media': { isVideoPath: key => key.includes('.mp4'), isWallpaperPkgPath: () => false },
         '../composables/useThumbnailCache': { thumbnailView: () => ({}), setThumbnail: (...args) => videoWrites.push(args) },
         '../composables/useProjectCover': { getProjectCover: () => '', projectCoverKey: source => 'project-cover:' + source },
@@ -122,6 +123,16 @@ async function main() {
     assert.equal(videoWrites[0][0], 'video:unselected.mp4?v=1', 'unselected video frame enters the shared persistent cache');
     assert.equal(pauses, 1);
     assert.equal(gallery.displayLoadingDescription.value, '已加载 7/12');
+    galleryState.wallpaperLoading = false; galleryState.wallpaperLoadedOnce = true; galleryState.wallpaperLoaded = 12;
+    assert.equal(gallery.displayLoadingDescription.value, '\u5df2\u52a0\u8f7d 12/12', 'completed and cached lists retain their count');
+    galleryState.wallpaperLoaded = galleryState.wallpaperTotal = 0;
+    assert.equal(gallery.displayLoadingDescription.value, '\u5df2\u52a0\u8f7d 0/0');
+    galleryState.wallpaperLoading = true;
+    assert.equal(gallery.displayLoadingDescription.value, '\u5df2\u52a0\u8f7d 0/?');
+    galleryState.sourceMode = 'file';
+    assert.equal(gallery.displayLoadingDescription.value, '', 'other source modes do not show playlist counts');
+    galleryState.sourceMode = 'wallpaper'; galleryState.wallpaperLoading = false; galleryState.wallpaperNotice = 'read failed';
+    assert.equal(gallery.displayLoadingDescription.value, '', 'failed reads do not show a successful completion count');
     assert.ok(gallerySource.includes('class="playlist-progress" role="status">{{ displayLoadingDescription }}'), 'live progress is visible outside flex rows');
     assert.match(gallerySource, /watch\(visibleWallpapers, \(\) => \{[\s\S]*?hydrateVideoThumbnails\(\);[\s\S]*?scenePreview.cancelQueuedExcept/, 'async playlist arrivals must query media cache without relying on parent onUpdated (el-card slots update separately)');
     console.log('PASS unselected video loads after hidden/pre-layout mount, caches its decoded frame, and playlist progress is visible');

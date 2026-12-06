@@ -32,11 +32,23 @@
                     </el-button>
                 </div>
             </template>
+            <el-select
+                v-if="state.sourceMode === 'wallpaper'"
+                class="saved-playlist-select"
+                size="small"
+                :model-value="state.wallpaperPlaylistName"
+                :aria-label="t('selectSavedWallpaperPlaylist')"
+                :placeholder="t('selectSavedWallpaperPlaylist')"
+                :disabled="state.wallpaperPlaylistNames.length === 0"
+                @change="onSelectSavedWallpaperPlaylist"
+            >
+                <el-option v-for="name in state.wallpaperPlaylistNames" :key="name" :label="name" :value="name" />
+            </el-select>
             <div class="playlist-tools">
                 <el-input v-model="wallpaperSearch" size="small" clearable :placeholder="t('searchWallpapers')" />
                 <el-button size="small" type="primary" :title="t('randomWallpaper')" @click="onRandomWallpaper"><el-icon><RefreshRight /></el-icon></el-button>
             </div>
-            <div v-if="isLoadingPlaylist" class="playlist-progress" role="status">{{ displayLoadingDescription }}</div>
+            <div v-if="showPlaylistProgress" class="playlist-progress" role="status">{{ displayLoadingDescription }}</div>
             <div v-if="displayWallpapers.length === 0" class="playlist-empty">
                 <!-- 触发加载后就在空态原来的位置显示实时进度，而不是「没有壁纸」。 -->
                 <div v-if="isLoadingPlaylist" class="playlist-loading" role="status" :aria-label="displayLoadingDescription">
@@ -161,10 +173,14 @@ const isLoadingPlaylist = computed(() =>
     state.sourceMode === 'wallpaper' && (state.wallpaperLoading || !state.wallpaperLoadedOnce)
 );
 
+const showPlaylistProgress = computed(() =>
+    state.sourceMode === 'wallpaper' && (isLoadingPlaylist.value || (state.wallpaperLoadedOnce && !state.wallpaperNotice))
+);
+
 const displayLoadingDescription = computed(() => {
-    if (!isLoadingPlaylist.value) { return ''; }
+    if (!showPlaylistProgress.value) { return ''; }
     // 总数还没盘出来时显示 0/?，避免出现「0/0」这种像加载完了的文案。
-    const total = state.wallpaperTotal > 0 ? String(state.wallpaperTotal) : '?';
+    const total = isLoadingPlaylist.value && state.wallpaperTotal === 0 ? '?' : String(state.wallpaperTotal);
     return t('wallpaperPlaylistLoading')
         .replace('{loaded}', String(state.wallpaperLoaded))
         .replace('{total}', total);
@@ -360,6 +376,10 @@ function onSelectWallpaperConfig() { bridge.post({ type: 'selectWallpaperConfig'
 /** 重新读取当前 config.json（不重新选文件）。 */
 const reloadingConfig = ref(false);
 let reloadTimer: ReturnType<typeof setTimeout> | undefined;
+function onSelectSavedWallpaperPlaylist(name: string) {
+    bridge.post({ type: 'selectWallpaperPlaylist', name });
+}
+
 function onReloadWallpaperConfig() {
     if (reloadingConfig.value) { return; }
     reloadingConfig.value = true;
@@ -626,6 +646,7 @@ onUnmounted(() => {
         }
     }
 }
+.saved-playlist-select { width: 100%; margin-bottom: 8px; }
 .playlist-tools { display: flex; gap: 8px; margin-bottom: 8px; }
 .playlist-tools .el-input { flex: 1; }
 .wallpaper-list {

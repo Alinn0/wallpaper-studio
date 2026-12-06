@@ -3,46 +3,42 @@
     // Hide the API so WebWallGL selects its in-memory bake cache instead.
     Object.defineProperty(globalThis, 'caches', { value: undefined, configurable: true });
 
-    /**
-     * 宿主页不可见时（iframe 被放到视口之外）浏览器会停发 requestAnimationFrame，WebWallGL
-     * 的渲染循环就永远产不出首帧，mount 只能等它自己的首帧看门狗报错（默认 60s）。这里先探
-     * 一次：若 500ms 内没有任何 rAF 回调，就把 rAF 换成定时器版本；rAF 正常时什么都不改。
-     *
-     * 只在宿主页本身可见时兜底：整个页面被隐藏（例如 VS Code 最小化）属于用户主动离开，
-     * 此时应当照旧让浏览器节流，避免后台空耗 CPU。
-     */
+    // Keep every queued callback recoverable, including callbacks queued before a stall.
+    // Native rAF wins normally; visible but throttled iframes fall back to a 30 Hz clock.
     (function ensureFrameClock() {
-        let alive = false;
-        let patched = false;
         const nativeRequest = window.requestAnimationFrame.bind(window);
         const nativeCancel = window.cancelAnimationFrame.bind(window);
-        nativeRequest(function() { alive = true; });
-        window.setTimeout(function() {
-            if (alive || patched) return;
-            if (document.visibilityState !== 'visible') return;
-            patched = true;
-            // 标记给帧率探测用：rAF 已被替换成定时器，此时不能当作屏幕刷新率。
-            globalThis.__wallpaperStudioFrameClockPatched = true;
-            const timers = new Map();
-            let counter = 0;
-            window.requestAnimationFrame = function(callback) {
-                const id = ++counter;
-                timers.set(id, window.setTimeout(function() {
-                    timers.delete(id);
-                    callback(performance.now());
-                }, 1000 / 30));
-                return id;
-            };
-            window.cancelAnimationFrame = function(id) {
-                const timer = timers.get(id);
-                if (timer === undefined) {
-                    nativeCancel(id);
+        const pending = new Map();
+        let counter = 0;
+        let fallback = false;
+        window.requestAnimationFrame = function(callback) {
+            const id = ++counter;
+            const entry = {};
+            pending.set(id, entry);
+            function finish(native, now) {
+                if (!pending.has(id)) return;
+                if (!native && document.hidden) {
+                    entry.timer = window.setTimeout(() => finish(false, performance.now()), 250);
                     return;
                 }
-                window.clearTimeout(timer);
-                timers.delete(id);
-            };
-        }, 500);
+                pending.delete(id);
+                window.clearTimeout(entry.timer);
+                nativeCancel(entry.native);
+                fallback = !native;
+                globalThis.__wallpaperStudioFrameClockPatched = fallback;
+                callback(now);
+            }
+            entry.native = nativeRequest(now => finish(true, now));
+            entry.timer = window.setTimeout(() => finish(false, performance.now()), fallback ? 1000 / 30 : 250);
+            return id;
+        };
+        window.cancelAnimationFrame = function(id) {
+            const entry = pending.get(id);
+            if (!entry) return;
+            pending.delete(id);
+            nativeCancel(entry.native);
+            window.clearTimeout(entry.timer);
+        };
     })();
 
     const host = document.getElementById('scene-host');
@@ -136,10 +132,13 @@
         });
     }
 
-    document.addEventListener('visibilitychange', function() {
+    function syncSceneVisibility() {
         if (!scene) return;
         if (document.hidden) scene.pause(); else scene.resume();
-    });
+    }
+    document.addEventListener('visibilitychange', syncSceneVisibility);
+    window.addEventListener('focus', syncSceneVisibility);
+    window.addEventListener('pageshow', syncSceneVisibility);
 
     /** 缩略图尺寸：首页和列表共用，背景渲染不会走这条截图链路。 */
     var THUMB_MAX_WIDTH = 640;
@@ -287,6 +286,7 @@
             scene = undefined;
         }
         host.replaceChildren();
+        let instance;
         try {
             const api = globalThis.WebWallGL;
             if (!api || typeof api.mount !== 'function' || typeof api.bytesSource !== 'function') {
@@ -294,7 +294,7 @@
             }
             // Reuse the shared measured limit. Only the explicit panel action samples the display.
             // Thumbnail work is capped at 24 FPS and never runs a second live scene.
-            const instance = await api.mount(host, {
+            instance = await api.mount(host, {
                 source: api.bytesSource(
                     new Uint8Array(message.bytes),
                     // 必须带上 project.json 的属性声明：WebWallGL 只有拿到声明才会把
@@ -309,6 +309,10 @@
                 volume: 0,
                 scripts: true,
                 properties: message.properties || {},
+                onError: function(error) {
+                    if (currentGeneration !== generation) return;
+                    parent.postMessage({ type: 'scene-error', token: message.token, message: String(error && error.message || error) }, '*');
+                },
                 bake: false
             });
             if (currentGeneration !== generation || token !== message.token) {
@@ -343,6 +347,13 @@
                 void captureFirstFrame(currentGeneration, message.token);
             }
         } catch (error) {
+            // WebWallGL can reject before returning the instance to the caller.
+            // Release it even if this load was cancelled or superseded.
+            const failedInstance = instance || (error && error.instance);
+            if (failedInstance) {
+                if (scene === failedInstance) scene = undefined;
+                failedInstance.destroy({ releasePkgCache: true });
+            }
             if (currentGeneration !== generation) return;
             parent.postMessage({
                 type: 'scene-error',

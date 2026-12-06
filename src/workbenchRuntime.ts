@@ -1,6 +1,7 @@
 import { MEDIA_HANDOFF_JS } from './mediaHandoff';
 import { IMAGE_FADE_JS, PRELOAD_IMAGE_JS } from './loaderFragments';
 import { SCENE_CONTINUITY_JS } from './sceneContinuity';
+import { STARTUP_BACKGROUND_JS } from './startupBackground';
 
 interface RuntimeOptions {
     escapedDesktopUrl: string;
@@ -11,6 +12,8 @@ interface RuntimeOptions {
     bootstrapCssFileName: string;
     perWindowBackground: boolean;
     sharedCssToken: string;
+    startupFolders?: Record<string, string>;
+    windows?: boolean;
 }
 
 /** Generates browser code without filesystem access or extension-host state. */
@@ -221,7 +224,8 @@ export function createWorkbenchRuntime(options: RuntimeOptions): string {
             };
             const cssUrl = resolveCssUrl();
             const cssBaseHref = getCssBaseHref(cssUrl);
-            const initialCssToken = 'bootstrap';
+            ${STARTUP_BACKGROUND_JS}
+            const initialCssToken = resolveStartupCssToken(window, ${JSON.stringify(options.startupFolders || {})}, ${!!options.windows});
 
             function cssUrlForToken(token) {
                 // 'shared' = 共用模式：回到不带 session 后缀的共享 CSS。
@@ -277,6 +281,8 @@ export function createWorkbenchRuntime(options: RuntimeOptions): string {
                 const state = targetWindow && targetWindow.__wallpaperStudioSceneState;
                 if (!state) return;
                 state.generation++;
+                state.pendingBytes = null;
+                state.startupWrite = null;
                 if (state.fetchController) { state.fetchController.abort(); state.fetchController = null; }
                 if (state.frame && state.frame.contentWindow) {
                     try {
@@ -387,44 +393,63 @@ export function createWorkbenchRuntime(options: RuntimeOptions): string {
                     }                });
             }
 
+            // Transfer only when both parallel tasks have completed. Consume the buffer
+            // before posting so repeated renderer-ready messages cannot reload the scene.
+            function sendScenePackage(targetWindow, state) {
+                if (targetWindow.__wallpaperStudioSceneState !== state || !state.rendererReady || !state.pendingBytes || !state.config) return;
+                const buffer = state.pendingBytes;
+                state.pendingBytes = null;
+                state.sentIdentity = wallpaperSceneIdentity(state.config);
+                // postMessage 走结构化克隆：这里的内容虽然来自 JSON.parse，
+                // 但仍做一次深拷贝，彻底排除被其他代码塞进的不可克隆值。
+                var project = state.config.project;
+                try { project = project ? JSON.parse(JSON.stringify(project)) : undefined; } catch (e) { project = undefined; }
+                var properties = state.config.properties || {};
+                try { properties = JSON.parse(JSON.stringify(properties)); } catch (e) { properties = {}; }
+                try {
+                    state.frame.contentWindow.postMessage({
+                        type: 'load',
+                        token: state.token,
+                        bytes: buffer,
+                        key: state.config.url,
+                        title: state.config.title,
+                        project: project,
+                        properties: properties,
+                        targetFps: state.config.targetFps,
+                        maxFps: state.config.maxFps
+                    }, '*', [buffer]);
+                } catch (error) {
+                    state.loading = false;
+                    if (state.onError) state.onError(error);
+                    notifyWallpaperRender(targetWindow, state.config, 'error', error.message);
+                    console.error('[WallpaperStudio] Scene load message failed:', error);
+                }
+            }
+
             function loadScenePackage(targetWindow, state) {
-                if (!state.rendererReady || state.loading || !state.config) return;
+                if (state.loading || !state.config) return;
                 state.loading = true;
                 const generation = state.generation;
-                const token = state.token;
+                const requestedConfig = state.config;
                 const startedAt = performance.now();
                 const controller = new AbortController();
                 state.fetchController = controller;
-                // Allow Electron to reuse the local package cache across
-                // workbench reloads instead of rereading the entire .pkg.
-                readWallpaperBytes(targetWindow, state.config.url, controller.signal).then(function(buffer) {
+                // Read and transfer bytes while the iframe initializes WebGL.
+                // Retain only the current package until renderer-ready.
+                readWallpaperSceneBytes(targetWindow, state.config, controller.signal).then(function(buffer) {
                     if (targetWindow.__wallpaperStudioSceneState !== state || state.generation !== generation) return;
                     recordWallpaperTiming(targetWindow, 'package-fetch', performance.now() - startedAt);
-                    state.sentIdentity = wallpaperSceneIdentity(state.config);
-                    // postMessage 走结构化克隆：这里的内容虽然来自 JSON.parse，
-                    // 但仍做一次深拷贝，彻底排除被其他代码塞进的不可克隆值。
-                    var project = state.config.project;
-                    try { project = project ? JSON.parse(JSON.stringify(project)) : undefined; } catch (e) { project = undefined; }
-                    var properties = state.config.properties || {};
-                    try { properties = JSON.parse(JSON.stringify(properties)); } catch (e) { properties = {}; }
-                    try {
-                        state.frame.contentWindow.postMessage({
-                            type: 'load',
-                            token: token,
-                            bytes: buffer,
-                            key: state.config.url,
-                            title: state.config.title,
-                            project: project,
-                            properties: properties,
-                            targetFps: state.config.targetFps,
-                            maxFps: state.config.maxFps
-                        }, '*', [buffer]);
-                    } catch (error) {
-                        state.loading = false;
-                        console.error('[WallpaperStudio] Scene load message failed:', error);
-                    }
+                    state.fetchController = null;
+                    state.startupWrite = prepareSceneStartupWrite(targetWindow, requestedConfig, buffer);
+                    state.pendingBytes = buffer;
+                    sendScenePackage(targetWindow, state);
                 }).catch(function(error) {
                     if (targetWindow.__wallpaperStudioSceneState === state && state.generation === generation) {
+                        if (requestedConfig.startupOnly && !state.config.startupOnly) {
+                            state.loading = false;
+                            loadScenePackage(targetWindow, state);
+                            return;
+                        }
                         if (state.onError) state.onError(error);
                         notifyWallpaperRender(targetWindow, state.config, 'error', error.message);
                         state.loading = false;
@@ -476,7 +501,7 @@ export function createWorkbenchRuntime(options: RuntimeOptions): string {
                             const message = event.data;
                             if (message.type === 'renderer-ready') {
                                 state.rendererReady = true;
-                                loadScenePackage(targetWindow, state);
+                                sendScenePackage(targetWindow, state);
                                 return;
                             }
                             if (message.token !== state.token) return;
@@ -485,10 +510,21 @@ export function createWorkbenchRuntime(options: RuntimeOptions): string {
                                 notifyWallpaperRender(targetWindow, state.config, 'ready');
                                 state.loading = false;
                                 state.ready = true;
+                                persistSceneStartupWrite(targetWindow, state);
+                                // Poster 已不再展示，此处保留调用以清除可能残留的旧 poster 元素（兼容性）
                                 clearWallpaperPoster(targetWindow);
-                                if (state.sentIdentity === wallpaperSceneIdentity(state.config)) {
-                                    saveWallpaperPoster(targetWindow, activeCssUrl(), state.config, message.poster);
-                                }
+                                // 场景首帧已就绪，淡入 iframe：从 opacity:0 过渡到目标透明度
+                                (function fadeInScene() {
+                                    var targetOpacity = state.config ? String(state.config.opacity) : '1';
+                                    frame.style.transition = 'opacity 0.4s ease';
+                                    frame.style.opacity = targetOpacity;
+                                    // 过渡结束后清除 transition，避免影响后续属性更新
+                                    var onEnd = function() {
+                                        frame.removeEventListener('transitionend', onEnd);
+                                        frame.style.transition = 'none';
+                                    };
+                                    frame.addEventListener('transitionend', onEnd, { once: true });
+                                })();
                                 recordWallpaperTiming(targetWindow, 'scene-mount', Number(message.mountMs) || 0);
                                 recordWallpaperTiming(targetWindow, 'renderer-switch-ready', performance.now() - state.requestedAt);
                                 frame.contentWindow.postMessage({ type: 'set-properties', properties: state.config.properties || {}, targetFps: state.config.targetFps, maxFps: state.config.maxFps }, '*');
@@ -497,26 +533,46 @@ export function createWorkbenchRuntime(options: RuntimeOptions): string {
                                 notifyWallpaperRender(targetWindow, state.config, 'error', message.message);
                                 state.loading = false;
                                 state.ready = false;
+                                state.startupWrite = null;
                                 console.error('[WallpaperStudio] Scene render failed:', message.message);
                             }
                         };
                         targetWindow.__wallpaperStudioSceneState = state;
                         targetWindow.addEventListener('message', state.messageHandler);
                         attachScenePointer(targetWindow, state);
+                        // 场景首次加载时 iframe 以透明度 0 出现，
+                        // scene-ready 后再淡入，避免预览截图 → 实时场景的割裂切换。
+                        frame.style.transition = 'none';
+                        frame.style.opacity = '0';
                         frame.src = sceneRendererUrl;
                         doc.body.prepend(frame);
-                        showWallpaperPoster(targetWindow, activeCssUrl(), config);
+                        // 不再展示 Poster 截图（它会造成"静态截图 → 动态场景"的瞬间跳变）
                     }
 
                     state.onReady = onReady;
                     state.onError = onError;
                     state.frame.title = config.title || 'Wallpaper Engine scene';
-                    state.frame.style.opacity = String(config.opacity);
+                    // 加载中保持 opacity:0，scene-ready 后由 fadeInScene() 淡入
+                    if (!state.ready) {
+                        state.frame.style.opacity = '0';
+                    } else {
+                        state.frame.style.opacity = String(config.opacity);
+                    }
                     state.frame.style.filter = 'blur(' + config.blur + 'px)';
                     state.frame.style.mixBlendMode = config.blendMode;
-                    if (state.url === config.url && (state.loading || state.ready)) {
+                    if (((config.cacheKey || (state.config && state.config.cacheKey)) ? (state.config && state.config.cacheKey === config.cacheKey && JSON.stringify(state.config.project) === JSON.stringify(config.project)) : state.url === config.url) && (state.loading || state.ready)) {
+                        // Host readiness must not wait for a slow/blocked IndexedDB read.
+                        // Keep bytes already delivered to the renderer; replace only a pending read.
+                        const takeOver = state.config.startupOnly && !config.startupOnly && state.fetchController;
                         // 记住最新配置，后续 applyToAll（窗口增删/主题切换）要用新值重建。
                         state.config = config;
+                        if (takeOver) {
+                            state.fetchController.abort();
+                            state.generation++;
+                            state.loading = false;
+                            state.url = config.url;
+                            loadScenePackage(targetWindow, state);
+                        }
                         if (state.ready && state.frame && state.frame.contentWindow) {
                             if (state.onReady) state.onReady();
                             notifyWallpaperRender(targetWindow, config, 'ready');
@@ -534,6 +590,8 @@ export function createWorkbenchRuntime(options: RuntimeOptions): string {
                     // The isolated renderer covers its old frame before replacing the single GPU scene.
                     if (state.fetchController) { state.fetchController.abort(); }
                     state.generation++;
+                    state.pendingBytes = null;
+                    state.startupWrite = null;
                     state.loading = false;
                     state.ready = false;
                     state.requestedAt = performance.now();
@@ -595,6 +653,16 @@ export function createWorkbenchRuntime(options: RuntimeOptions): string {
                     }
                 } catch (e) {
                     // Auxiliary windows may not allow property writes during init.
+                }
+                // Early loads only use the selected folder's persisted content key, never an old port.
+                if (!window.__wallpaperStudioHostReady && lastSceneConfig) {
+                    applyStyle(w, lastCss);
+                    clearStartupWallpaperCover(w);
+                    if (lastSceneConfig.cacheKey) {
+                        applyWallpaperHandoff(w, lastCss, null,
+                            Object.assign({}, lastSceneConfig, { startupOnly: true, receipt: undefined }));
+                    }
+                    return;
                 }
                 applyWallpaperHandoff(w, lastCss, lastVideoConfig, lastSceneConfig);
             }
@@ -708,6 +776,10 @@ export function createWorkbenchRuntime(options: RuntimeOptions): string {
                     if (!r.ok) throw new Error('Background CSS read failed: ' + r.status);
                     return r.text();
                 }).then(css => {
+                    if (currentCssUrl !== activeCssUrl()) {
+                        cssReloadPending = true;
+                        return;
+                    }
                     const resolvedCss = replaceRelativeTokens(css, getCssBaseHref(currentCssUrl) || cssBaseHref);
                     lastCss = resolvedCss;
 
@@ -769,15 +841,16 @@ export function createWorkbenchRuntime(options: RuntimeOptions): string {
 
             // 1. Event Hook: Listen for status bar message
             try {
-                const observer = registerObserver(new MutationObserver((mutations) => {
-                    for (const mutation of mutations) {
-                        const target = mutation.target;
+                const handleReloadTrigger = (target) => {
                         // Check text content of the mutated node
                         if (target.textContent && target.textContent.includes('wallpaper-studio-reload-trigger')) {
                             // ':js:' means the dynamic bundle itself changed and must be
                             // re-imported; a CSS-only change just refreshes the stylesheet
                             // so the injected runtime keeps its state.
                             const triggerMatch = target.textContent.match(/wallpaper-studio-reload-trigger:(css|js):\\d+:([0-9a-z]+)/i);
+                            if (!triggerMatch || window.__wallpaperStudioLastTrigger === triggerMatch[0]) return false;
+                            window.__wallpaperStudioLastTrigger = triggerMatch[0];
+                            window.__wallpaperStudioHostReady = true;
                             if (triggerMatch && triggerMatch[2]) {
                                 window.__wallpaperStudioCssUrl = cssUrlForToken(triggerMatch[2]);
                             }
@@ -789,8 +862,13 @@ export function createWorkbenchRuntime(options: RuntimeOptions): string {
                                 scheduleLoadCss('statusbar', 0, true);
                                 scheduleLoadCss('statusbar-followup', 600);
                             }
-                            return;
+                            return true;
                         }
+                        return false;
+                };
+                const observer = registerObserver(new MutationObserver((mutations) => {
+                    for (const mutation of mutations) {
+                        if (handleReloadTrigger(mutation.target)) return;
                     }
                 }));
 
@@ -803,10 +881,13 @@ export function createWorkbenchRuntime(options: RuntimeOptions): string {
                             characterData: true,
                             childList: true
                         });
+                        // The extension can publish before this observer attaches.
+                        // Consume an existing trigger rather than waiting for a mutation.
+                        handleReloadTrigger(statusBar);
                         console.log('[WallpaperStudio] Observer attached to:', statusBar);
                     } else {
                         // Retry if not found yet
-                        registerTimer(setTimeout(findStatusBar, 2000));
+                        registerTimer(setTimeout(findStatusBar, 100));
                     }
                 };
 

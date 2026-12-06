@@ -26,7 +26,7 @@ async function main() {
         const extraDir = path.join(temp, 'unvisited-wallpaper'); fs.mkdirSync(extraDir);
         const other = path.join(extraDir, 'scene.pkg'); fs.copyFileSync(process.env.WALLPAPER_STUDIO_SMOKE_CACHE_SCENE, other);
         const items = [process.env.WALLPAPER_STUDIO_SMOKE_CACHE_SCENE, other, ...(process.env.WALLPAPER_STUDIO_SMOKE_VIDEO ? [process.env.WALLPAPER_STUDIO_SMOKE_VIDEO] : [])];
-        fs.writeFileSync(configFile, JSON.stringify({ [os.userInfo().username]: { general: { wallpaperconfig: { selectedwallpapers: { Monitor0: { playlist: { items } } } } } } }));
+        fs.writeFileSync(configFile, JSON.stringify({ [os.userInfo().username]: { general: { playlists: [{ name: '1', items }] } } }));
     }
     if (fresh) fs.writeFileSync(path.join(state, 'library.json'), JSON.stringify({ version: 1, values: lifecycle
         ? { wallpaperStudioSourceMode: 'wallpaper', wallpaperStudioWallpaperConfig: configFile }

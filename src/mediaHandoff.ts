@@ -1,5 +1,9 @@
 /** Browser-only helpers: keep the displayed media until its replacement has a frame. */
 export const MEDIA_HANDOFF_JS = String.raw`
+function clearStartupWallpaperCover(w) {
+    const cover = w.document.getElementById('wallpaper-studio-startup-cover');
+    if (cover) cover.remove();
+}
 function releaseWallpaperVideo(video) {
     if (!video) return;
     if (video.__cancel) video.__cancel();
@@ -49,7 +53,12 @@ function applyVideo(w, config, ready, failed) {
         video.removeEventListener('error', error);
         if (frame !== undefined && video.cancelVideoFrameCallback) video.cancelVideoFrameCallback(frame);
     };
-    video.__cancel = () => { cancelled = true; transfer.abort(); cleanup(); };
+    video.__cancel = () => {
+        cancelled = true; transfer.abort(); cleanup();
+        video.removeEventListener('ended', restart);
+        doc.removeEventListener('visibilitychange', resume);
+        w.removeEventListener('focus', resume);
+    };
     const fail = reason => {
         if (!active()) return;
         cancelPendingVideo(w);
@@ -71,6 +80,19 @@ function applyVideo(w, config, ready, failed) {
         else w.requestAnimationFrame(() => w.requestAnimationFrame(commit));
     }
     function play() { video.play().catch(error => { if (error.name !== 'AbortError') console.warn('[WallpaperStudio] Video playback:', error); }); }
+    // Keep these listeners after the first-frame handoff. Some media backends
+    // still reach ended with loop enabled, especially after window suspension.
+    function restart() {
+        if (cancelled) return;
+        video.loop = true;
+        video.currentTime = 0;
+        play();
+    }
+    function resume() {
+        if (cancelled || doc.hidden) return;
+        if (video.ended) restart();
+        else if (video.paused) play();
+    }
     async function useBlob() {
         if (!active() || fallback || video.readyState >= 2) return;
         fallback = true;
@@ -96,6 +118,9 @@ function applyVideo(w, config, ready, failed) {
     }
     video.addEventListener('loadeddata', loaded);
     video.addEventListener('error', error);
+    video.addEventListener('ended', restart);
+    doc.addEventListener('visibilitychange', resume);
+    w.addEventListener('focus', resume);
     deadline = setTimeout(() => fail(Error('Video first frame timed out')), 45000);
     if (/^wss?:/i.test(config.url)) { void useBlob(); }
     else {
@@ -104,7 +129,8 @@ function applyVideo(w, config, ready, failed) {
     }
 }
 function applyWallpaperHandoff(w, css, video, scene) {
-    const key = css;
+    clearStartupWallpaperCover(w);
+    const key = css + (scene && scene.startupOnly ? ':startup' : '');
     const previous = w.__wallpaperStudioHandoff;
     if (previous && previous.key === key && !previous.failed) return;
     if (previous && previous.cancel) previous.cancel();
@@ -124,8 +150,11 @@ function applyWallpaperHandoff(w, css, video, scene) {
             state.onReady = null; state.onError = null;
             // Invalidate an in-flight mount but keep the renderer's old poster.
             state.frame.contentWindow.postMessage({ type: 'cancel-load', token: state.token }, '*');
+            state.pendingBytes = null;
+            state.startupWrite = null;
             state.generation++; state.loading = false; state.ready = false; state.url = ''; state.token = '';
         }
+        if (scene && scene.startupOnly) return;
         console.error('[WallpaperStudio] Keeping previous wallpaper:', error);
         const notice = w.document.createElement('div');
         notice.textContent = 'Wallpaper could not load. Previous background kept.';
@@ -138,6 +167,8 @@ function applyWallpaperHandoff(w, css, video, scene) {
         if (!active() || request.done) return;
         request.done = true; clearTimeout(timer);
         applyStyle(w, css);
+        const cover = w.document.getElementById('wallpaper-studio-startup-cover');
+        if (cover) cover.remove();
         if (!video) applyVideo(w, null);
         if (!scene) disposeScene(w, true);
         else {
@@ -152,12 +183,14 @@ function applyWallpaperHandoff(w, css, video, scene) {
         oldScene.onReady = null; oldScene.onError = null;
         if (!scene && !oldScene.ready) {
             oldScene.generation++;
+            oldScene.pendingBytes = null;
             if (oldScene.fetchController) oldScene.fetchController.abort();
             oldScene.frame.contentWindow.postMessage({ type: 'cancel-load', token: oldScene.token }, '*');
             oldScene.loading = false; oldScene.url = ''; oldScene.token = '';
         }
     }
     timer = setTimeout(() => fail(Error('Wallpaper first frame timed out')), 45000);
+
     if (video) applyVideo(w, video, commit, fail);
     else if (scene) {
         applyScene(w, scene, commit, fail);

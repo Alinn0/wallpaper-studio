@@ -22,6 +22,8 @@ import {
 } from './backgroundCss';
 import { createWorkbenchRuntime } from './workbenchRuntime';
 import { backgroundSourceMarker, matchesBackgroundSource, patchBackgroundAppearance } from './backgroundCache';
+import { startupFolderTokens } from './startupBackground';
+import { readRuntimeState } from './runtimeStore';
 import {
     CUSTOM_SCENE_HTML_FILE_NAME,
     CUSTOM_SCENE_JS_FILE_NAME,
@@ -91,7 +93,12 @@ export function getActiveWindowCssFile(): { filePath: string; token: string } {
 }
 
 export async function hasCachedBackgroundCss(imagePath: string): Promise<boolean> {
-    try { return matchesBackgroundSource(await fse.readFile(getActiveWindowCssFile().filePath, 'utf8'), imagePath); }
+    try {
+        const css = await fse.readFile(getActiveWindowCssFile().filePath, 'utf8');
+        // These capabilities belong to the previous extension process. Wait for
+        // fresh resources; the renderer can display saved artwork meanwhile.
+        return matchesBackgroundSource(css, imagePath) && !SCENE_BLOCK_RE.test(css) && !/wss?:\/\//i.test(css);
+    }
     catch { return false; }
 }
 
@@ -485,6 +492,7 @@ export class FileDom {
     private isWallpaperPkg: boolean = false;
     private wallpaperPkgSourcePath?: string;
     private wallpaperSceneUrl?: string;
+    private sceneCacheKey?: string;
     private sceneHtml?: string;
     private sceneSignature?: string;
     private renderReceipt?: RenderReceipt;
@@ -1225,6 +1233,7 @@ export class FileDom {
         await validateWallpaperPkgFile(source);
         const cached = await copyWallpaperScenePackage(source, undefined, this.signal);
         this.checkCurrent();
+        this.sceneCacheKey = path.basename(cached).replace(/^wallpaper-scene-/, "").replace(/\.pkg$/, "");
         this.wallpaperSceneUrl = await this.externalAssetUrl(await registerWallpaperAsset(
             'scene:' + path.resolve(source) + ':' + path.basename(cached), signal => readWallpaperScenePackage(source, signal)
         ));
@@ -1519,7 +1528,7 @@ export class FileDom {
         let cssPath = this.escapeTemplateLiteral(rawPath);
 
         if (this.isWallpaperPkg) {
-            const config = createSceneRenderConfig({
+            const config = { ...createSceneRenderConfig({
                 url: this.wallpaperSceneUrl || rawPath,
                 receipt: this.receiptUrl,
                 title: path.basename(this.wallpaperPkgSourcePath || rawPath),
@@ -1532,7 +1541,7 @@ export class FileDom {
                 blendMode: resolveBlendModeValue(this.blendModel),
                 targetFps: this.workConfig.get<number>('targetFps', 60),
                 maxFps: this.workConfig.get<number>('maxFps', 0)
-            });
+            }), cacheKey: !IS_CODE_SERVER_TARGET && !env.remoteName ? this.sceneCacheKey : undefined };
             const jsonConfig = JSON.stringify(config)
                 .replace(/`/g, '\\`')
                 .replace(/\$\{/g, '\\${');
@@ -1608,7 +1617,9 @@ export class FileDom {
             relativePlaceholder: this.escapeTemplateLiteral(RELATIVE_URL_PLACEHOLDER),
             bootstrapCssFileName: this.escapeTemplateLiteral(BOOTSTRAP_CSS_FILE_NAME),
             perWindowBackground: isPerWindowEnabled(),
-            sharedCssToken: SHARED_CSS_TOKEN
+            sharedCssToken: SHARED_CSS_TOKEN,
+            startupFolders: startupFolderTokens(readRuntimeState().workspacePaths),
+            windows: process.platform === 'win32'
         });
     }
 

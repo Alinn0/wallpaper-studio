@@ -44,8 +44,8 @@ import {
     getWallpaperPropertyOverrides,
     setWallpaperProperties
 } from './wallpaperEngine';
-import { clearWallpaperProjectCache, WALLPAPER_USER_KEY } from './wallpaperEngine';
-import { resolveActiveWallpaperUser, readWallpaperResourceDirectories } from './wallpaperEngine';
+import { clearWallpaperProjectCache, WALLPAPER_PLAYLIST_KEY, WALLPAPER_USER_KEY } from './wallpaperEngine';
+import { readWallpaperPlaylistSelection, readWallpaperResourceDirectories } from './wallpaperEngine';
 import { isWallpaperPkgPath } from './wallpaperPkg';
 import {
     DEFAULT_SOURCE_MODE,
@@ -114,6 +114,8 @@ export class StudioViewProvider implements WebviewViewProvider {
     private wallpaperEntries: WallpaperEntry[] = [];
     /** 上次读取的壁纸引擎用户节点；变了就说明换了账号，必须整份重读。 */
     private wallpaperUser = '';
+    private wallpaperPlaylistNames: string[] = [];
+    private wallpaperPlaylistName = '';
     /** 壁纸播放列表为空的提示文案（仅 wallpaper 模式推送）。 */
     private wallpaperNotice = '';
     /** 已经弹过的提示文案，避免每次 pushState 都重复弹 toast。 */
@@ -412,6 +414,8 @@ export class StudioViewProvider implements WebviewViewProvider {
                     folderImagesTotal,
                     wallpaperConfigEnabled: wallpaperMode,
                     wallpaperConfigPath: this.wallpaperConfigPath,
+                    wallpaperPlaylistNames: this.wallpaperPlaylistNames,
+                    wallpaperPlaylistName: this.wallpaperPlaylistName,
                     // 播放列表为空的原因（只在 wallpaper 模式有意义）。
                     wallpaperNotice: wallpaperMode ? this.wallpaperNotice : '',
                     // 加载态不能挂在 wallpaperMode 上：配置刚切换/读取中时它会短暂为 false，
@@ -783,6 +787,14 @@ export class StudioViewProvider implements WebviewViewProvider {
                 return;
             }
 
+            case 'selectWallpaperPlaylist': {
+                if (this.sourceMode !== 'wallpaper' || !this.wallpaperPlaylistNames.includes(msg.name)) { return; }
+                await this.ctx.globalState.update(WALLPAPER_PLAYLIST_KEY, msg.name);
+                await this.syncWallpaperPlaylist();
+                this.pushState();
+                return;
+            }
+
             case 'reloadWallpaperConfig': {
                 // 重新读取当前 config.json：清缓存 → 重新解析 → 重建列表。
                 // 只读，不修改 config.json，也不动磁盘上的壁纸文件。
@@ -998,6 +1010,7 @@ export class StudioViewProvider implements WebviewViewProvider {
             'wallpaperStudioOnlineImageList',
             'wallpaperStudioWallpaperConfig',
             WALLPAPER_USER_KEY,
+            WALLPAPER_PLAYLIST_KEY,
             'wallpaperStudioWallpaperEnabled',
             'wallpaperStudioSourceMode',
             'wallpaperStudioSingleImageSource',
@@ -1019,6 +1032,8 @@ export class StudioViewProvider implements WebviewViewProvider {
 
         this.wallpaperEntries = [];
         this.wallpaperUser = '';
+        this.wallpaperPlaylistNames = [];
+        this.wallpaperPlaylistName = '';
         this.wallpaperNotice = '';
         this.notifiedWallpaperNotice = '';
         this.wallpaperLoading = false;
@@ -1080,7 +1095,10 @@ export class StudioViewProvider implements WebviewViewProvider {
             const stat = fs.statSync(this.wallpaperConfigPath);
             signature = `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
         } catch { /* A newly created file invalidates the missing-file result. */ }
-        return JSON.stringify([this.wallpaperConfigPath, signature, readRemovedWallpapers(this.ctx.globalState)]);
+        return JSON.stringify([
+            this.wallpaperConfigPath, signature, readRemovedWallpapers(this.ctx.globalState),
+            this.ctx.globalState.get<string>(WALLPAPER_PLAYLIST_KEY, '')
+        ]);
     }
 
     private syncWallpaperPlaylist(force = false): Promise<void> {
@@ -1093,7 +1111,7 @@ export class StudioViewProvider implements WebviewViewProvider {
         this.wallpaperCompletedKey = '';
         const generation = ++this.wallpaperSyncGeneration;
         this.wallpaperSyncKey = key;
-        const sync = this.syncWallpaperPlaylistImpl(force, generation, configPath).then(success => {
+        const sync = this.syncWallpaperPlaylistImpl(force, generation, configPath, contentKey).then(success => {
             const currentUser = this.ctx.globalState.get<string>(WALLPAPER_USER_KEY, '');
             if (success && generation === this.wallpaperSyncGeneration && contentKey === this.wallpaperPlaylistContentKey()
                 && (currentUser === storedUser || currentUser === this.wallpaperUser)) {
@@ -1109,7 +1127,7 @@ export class StudioViewProvider implements WebviewViewProvider {
         return sync;
     }
 
-    private async syncWallpaperPlaylistImpl(force: boolean, generation: number, configPath: string): Promise<boolean> {
+    private async syncWallpaperPlaylistImpl(force: boolean, generation: number, configPath: string, contentKey: string): Promise<boolean> {
         const isCurrent = () => generation === this.wallpaperSyncGeneration && configPath === this.wallpaperConfigPath;
         this.wallpaperNotice = '';
         this.wallpaperLoading = true;
@@ -1122,22 +1140,30 @@ export class StudioViewProvider implements WebviewViewProvider {
             if (!fs.existsSync(configPath)) {
                 this.wallpaperEntries = [];
                 this.wallpaperUser = '';
+                this.wallpaperPlaylistNames = [];
+                this.wallpaperPlaylistName = '';
                 forgetWallpaperPlaylist();
                 return true;
             }
 
             const stored = this.ctx.globalState.get<string>(WALLPAPER_USER_KEY, '');
-            const active = resolveActiveWallpaperUser(configPath, stored);
-            const user = active?.user || '';
+            const { user, names, name } = readWallpaperPlaylistSelection(
+                configPath, stored, this.ctx.globalState.get<string>(WALLPAPER_PLAYLIST_KEY, '')
+            );
+            const selectionChanged = name !== this.wallpaperPlaylistName
+                || JSON.stringify(names) !== JSON.stringify(this.wallpaperPlaylistNames);
+            this.wallpaperPlaylistNames = names;
+            this.wallpaperPlaylistName = name;
+            if (selectionChanged) { this.pushState(false); }
             const removed = readRemovedWallpapers(this.ctx.globalState);
             // 换用户等于换整个播放列表，项目元数据缓存也得一起丢。
-            if (active && this.wallpaperUser && active.user !== this.wallpaperUser) { force = true; }
+            if (user && this.wallpaperUser && user !== this.wallpaperUser) { force = true; }
             if (force) {
                 clearWallpaperProjectCache();
                 forgetWallpaperPlaylist();
             }
 
-            const entries = user
+            const entries = name
                 ? await readWallpaperPlaylistAsync(
                     configPath,
                     removed,
@@ -1150,7 +1176,8 @@ export class StudioViewProvider implements WebviewViewProvider {
                         // 第一项（loaded=0）用来第一时间把总数告诉面板。
                         this.pushWallpaperLoadingProgress(loaded === 0);
                     },
-                    force
+                    force,
+                    name
                 )
                 : [];
             if (!isCurrent()) { return false; }
@@ -1160,25 +1187,25 @@ export class StudioViewProvider implements WebviewViewProvider {
                 await this.ctx.globalState.update(WALLPAPER_USER_KEY, user);
                 if (!isCurrent()) { return false; }
             }
-            // 找不到当前用户（账号被换掉 / 删掉）或该用户播放列表为空，都要明确提示，
-            // 而不是让面板停在"什么都没有"的状态里让用户自己猜。
             if (!this.wallpaperEntries.length) {
                 forgetWallpaperPlaylist();
-                this.wallpaperNotice = this.wallpaperUser
-                    ? `Wallpaper 播放列表为空：当前用户「${this.wallpaperUser}」没有壁纸，请在 Wallpaper Engine 的播放列表里面添加壁纸。`
-                    : '没有找到当前用户在 config.json 里的播放列表，请在 Wallpaper Engine 的播放列表里面添加壁纸。';
+                this.wallpaperNotice = name
+                    ? `已保存的播放列表「${name}」中没有可用壁纸。`
+                    : '没有找到已保存的播放列表，请在 Wallpaper Engine 中保存播放列表后重新读取配置。';
             } else {
                 // 列表恢复了就允许下次空列表时重新提示。
                 this.notifiedWallpaperNotice = '';
                 // 随机 / 上一张 / 轮播的候选查询复用这份结果，不再同步重解析。
-                rememberWallpaperPlaylist(
-                    configPath, removed, user, entries
-                );
+                if (contentKey === this.wallpaperPlaylistContentKey()) {
+                    rememberWallpaperPlaylist(configPath, removed, user, entries, name);
+                }
             }
             return true;
         } catch (error) {
             if (!isCurrent()) { return false; }
             this.wallpaperEntries = [];
+            this.wallpaperPlaylistNames = [];
+            this.wallpaperPlaylistName = '';
             forgetWallpaperPlaylist();
             this.wallpaperNotice = '读取 Wallpaper 播放列表失败，请检查 config.json 是否完整。';
             console.error('[WallpaperStudio] Failed to sync Wallpaper Engine playlist:', error);
@@ -1265,7 +1292,8 @@ export class StudioViewProvider implements WebviewViewProvider {
         add(expandPathVariables(getAppConfig().get<string>('randomImageFolder') || ''));
         for (const file of getLocalFiles()) { add(path.dirname(file)); }
         for (const directory of readWallpaperResourceDirectories(this.wallpaperConfigPath,
-            this.ctx.globalState.get<string>(WALLPAPER_USER_KEY, ''))) { add(directory); }
+            this.ctx.globalState.get<string>(WALLPAPER_USER_KEY, ''),
+            this.ctx.globalState.get<string>(WALLPAPER_PLAYLIST_KEY, ''))) { add(directory); }
         (workspace.workspaceFolders || []).forEach(f => add(f.uri.fsPath));
     }
 

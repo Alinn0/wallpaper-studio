@@ -89,10 +89,16 @@ assert(
     gallerySource.includes('!state.wallpaperLoadedOnce'),
     'gallery must treat "never loaded yet" as loading instead of showing the empty state'
 );
-assert(
-    gallerySource.includes('const total = state.wallpaperTotal > 0 ? String(state.wallpaperTotal) : \'?\''),
-    'accessible progress must retain 0/? until the total is known'
-);
+const loadingDescription = gallerySource.match(/const displayLoadingDescription = computed\(\(\) => \{([\s\S]*?)\n\}\);/);
+assert(loadingDescription, 'gallery exposes a progress description');
+const describeProgress = (loading, loaded, total) => require('vm').runInNewContext(
+    '(function() {' + loadingDescription[1] + '})()', {
+        showPlaylistProgress: { value: true }, isLoadingPlaylist: { value: loading },
+        state: { wallpaperLoaded: loaded, wallpaperTotal: total }, t: () => '{loaded}/{total}'
+    });
+assert.equal(describeProgress(true, 0, 0), '0/?', 'unknown total remains accessible');
+assert.equal(describeProgress(true, 3, 10), '3/10');
+assert.equal(describeProgress(false, 0, 0), '0/0', 'completed empty playlist is a known zero');
 assert(
     gallerySource.includes(':aria-label="displayLoadingDescription"') &&
     gallerySource.includes('class="playlist-progress" role="status">{{ displayLoadingDescription }}') && !gallerySource.includes("t('wallpaperSwitchLoading')"),

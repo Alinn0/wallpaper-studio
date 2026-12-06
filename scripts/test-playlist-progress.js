@@ -35,11 +35,7 @@ const configPath = path.join(tempRoot, 'config.json');
 fs.writeFileSync(configPath, JSON.stringify({
     [user]: {
         general: {
-            wallpaperconfig: {
-                selectedwallpapers: {
-                    Monitor0: { playlist: { items } }
-                }
-            }
+            playlists: [{ name: '1', items }]
         }
     }
 }), 'utf8');

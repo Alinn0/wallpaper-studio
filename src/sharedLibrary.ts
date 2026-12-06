@@ -11,6 +11,7 @@ const FILE = path.join(process.env.WALLPAPER_STUDIO_DATA_DIR || path.join(os.hom
 export const LIBRARY_KEYS = [
     'wallpaperStudioSourceMode', 'wallpaperStudioLocalFiles',
     'wallpaperStudioWallpaperConfig', 'wallpaperStudioWallpaperUser',
+    'wallpaperStudioWallpaperPlaylist',
     'wallpaperStudioWallpaperRemoved', 'wallpaperStudioFolderRemoved', 'wallpaperStudioWallpaperProperties'
 ];
 const keys = new Set(LIBRARY_KEYS);

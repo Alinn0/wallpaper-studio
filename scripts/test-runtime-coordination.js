@@ -111,7 +111,7 @@ async function main() {
     const presence = coordination.startWorkspacePresence(() => 'live');
     const { collectStaleWindowCssFiles } = load('out/FileDom.js', {
         vscode: { env: { appRoot: wbRoot, uiKind: 1 }, UIKind: { Desktop: 1, Web: 2 } },
-        './global': {}, './SudoPromptHelper': {}, './windowBackground': { getWindowCssFileName: () => 'css-wallpaper-studio.current.css' }
+        './global': {}, './SudoPromptHelper': {}, './runtimeStore': { readRuntimeState: () => ({ workspacePaths: {} }) }, './windowBackground': { getWindowCssFileName: () => 'css-wallpaper-studio.current.css' }
     });
     await collectStaleWindowCssFiles(); presence.dispose();
     assert.ok(fs.existsSync(path.join(wb, 'css-wallpaper-studio.live.css')));
