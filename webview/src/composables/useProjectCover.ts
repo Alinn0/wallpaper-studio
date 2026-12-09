@@ -1,5 +1,6 @@
 import { reactive } from 'vue';
 import { ensureThumbnails, getThumbnail, setThumbnail } from './useThumbnailCache';
+import { renderThumbnailDataUrl } from '../utils/thumbnail';
 
 /** Shared artwork cache for list and home, separate from rendered media frames. */
 export const projectCoverKey = (source: string): string => `project-cover:${source}`;
@@ -70,14 +71,12 @@ async function loadProjectCover(source: string, signal: AbortSignal): Promise<st
                 return;
             }
             try {
-                const scale = Math.min(1, 320 / image.naturalWidth, 320 / image.naturalHeight);
-                const canvas = document.createElement('canvas');
-                canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
-                canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
-                const context = canvas.getContext('2d');
-                if (!context) { finish(); return; }
-                context.drawImage(image, 0, 0, canvas.width, canvas.height);
-                const value = canvas.toDataURL('image/jpeg', 0.75);
+                const value = renderThumbnailDataUrl(image, image.naturalWidth, image.naturalHeight, {
+                    maxWidth: 320,
+                    maxHeight: 320,
+                    quality: 0.75
+                });
+                if (!value) { finish(); return; }
                 setThumbnail(key, value);
                 finish(value);
             } catch { finish(); }

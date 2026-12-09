@@ -1,6 +1,9 @@
 import { reactive } from 'vue';
 import { useBridge } from './useBridge';
 import type { SceneRenderConfig } from '../../../src/sceneRender';
+import type { WallpaperProperty } from '../../../src/wallpaperTypes';
+import type { ExtensionStatePayload } from '../../../src/webviewProtocol';
+export type { WallpaperProperty } from '../../../src/wallpaperTypes';
 
 
 /**
@@ -59,28 +62,8 @@ export interface StudioState {
         mediaSource: string;
         sceneSource: string;
         active: boolean;
-        properties: Array<{
-            key: string;
-            type: string;
-            text: string;
-            value: unknown;
-            min?: number;
-            max?: number;
-            step?: number;
-            options?: Array<{ label: string; value: string }>;
-        }>;
+        properties: WallpaperProperty[];
     }>;
-}
-
-export interface WallpaperProperty {
-    key: string;
-    type: string;
-    text: string;
-    value: unknown;
-    min?: number;
-    max?: number;
-    step?: number;
-    options?: Array<{ label: string; value: string }>;
 }
 
 export const config = reactive<StudioConfig>({
@@ -142,14 +125,36 @@ export const brand = reactive<StudioBrand>({
 });
 
 /**
- * 本地正在编辑（防抖发送中/刚发送）的字段 → 失效时间戳。
- * 扩展回推的完整 state 会跳过这些字段，避免覆盖用户正在拖动的值。
+ * 本地正在编辑的字段追踪：
+ * - 优先使用递增版本号（revision）：宿主回推 state 时携带已确认的 ackRevision，
+ *   只跳过 revision > ackRevision 的在途修改，宿主落盘回推后立刻解除屏蔽，不依赖猜测时间窗；
+ * - 保留 markDirty 时间窗作为不带 revision 的旧调用兜底。
  */
 type DirtyScope = 'config' | 'state';
+let localRevision = 0;
+const dirtyRevision: Record<DirtyScope, Map<string, number>> = {
+    config: new Map(),
+    state: new Map()
+};
 const dirtyUntil: Record<DirtyScope, Map<string, number>> = {
     config: new Map(),
     state: new Map()
 };
+
+export function nextRevision(scope: DirtyScope, key: string): number {
+    const rev = ++localRevision;
+    dirtyRevision[scope].set(key, rev);
+    return rev;
+}
+
+export function clearRevision(scope: DirtyScope, key: string): void {
+    dirtyRevision[scope].delete(key);
+    dirtyUntil[scope].delete(key);
+}
+
+export function isRevisionPending(scope: DirtyScope, key: string): boolean {
+    return dirtyRevision[scope].has(key);
+}
 
 export function markDirty(scope: DirtyScope, key: string, ms: number) {
     const until = Date.now() + ms;
@@ -157,7 +162,18 @@ export function markDirty(scope: DirtyScope, key: string, ms: number) {
     if ((map.get(key) ?? 0) < until) { map.set(key, until); }
 }
 
+function acknowledgeRevision(ackRevision: number | undefined): void {
+    if (typeof ackRevision !== 'number' || ackRevision <= 0) { return; }
+    for (const scope of ['config', 'state'] as const) {
+        const map = dirtyRevision[scope];
+        for (const [key, rev] of map) {
+            if (rev <= ackRevision) { map.delete(key); }
+        }
+    }
+}
+
 function isDirty(scope: DirtyScope, key: string): boolean {
+    if (dirtyRevision[scope].has(key)) { return true; }
     const map = dirtyUntil[scope];
     const until = map.get(key);
     if (until === undefined) { return false; }
@@ -172,8 +188,9 @@ function assignClean(scope: DirtyScope, target: Record<string, any>, src: Record
     }
 }
 
-export function applyState(data: any) {
+export function applyState(data: ExtensionStatePayload | any, ackRevision?: number) {
     if (!data) { return; }
+    acknowledgeRevision(ackRevision);
     if (data.config) { assignClean('config', config, data.config); }
     if (data.state)  { assignClean('state', state, data.state); }
     if (data.state?.sourceMode && typeof document !== 'undefined') {

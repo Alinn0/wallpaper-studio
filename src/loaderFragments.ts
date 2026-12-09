@@ -54,22 +54,17 @@ function preloadBackgroundImage(css) {
 
 /**
  * A6 修复片段：`background-image` 是 CSS 不可过渡的属性（discrete，不能插值），
- * 换图本身是瞬间切换。此前用临时 div 层 + opacity 动画做交叉淡化，但
- * mix-blend-mode / filter 在 opacity 动画期间被合成器提升后混合会退化，
- * 导致新图瞬间以原色（normal）显示——表现为"切过来的一瞬间亮度特别高"。
- *
- * 现在改为**图片级交叉淡化**：不动 div、不动 opacity，全程 body::before 保持
- * 完整规则（blend / blur / opacity 恒定），只逐帧把 background-image 换成
- * `cross-fade(url(旧图) p%, url(新图) q%)`，由浏览器在图片层做混合——
- * 亮度、混合模式与最终状态完全一致，无任何瞬时异常。
- *   1. 换图时记录旧图 URL，用 cross-fade 从「旧图 100%」逐帧过渡到「新图 100%」；
- *   2. 完成帧后写入新 CSS（与最后一帧内容相同，无感知切换）；
- *   3. prefers-reduced-motion / 首次应用 / 无旧图 / 视频 → 直接切换。
+ * 换图本身是瞬间切换。本片段通过等透明度双层交叉淡化实现平滑切换：
+ *   1. 创建临时层 `#wallpaper-studio-fade-layer` 复用目标 `body::before` 规则；
+ *   2. 按帧将旧层透明度从 targetOpacity 降到 0，同时新层从 0 升到 targetOpacity，
+ *      保证两层叠加总强度不超过用户设置的透明度（避免切入瞬间过亮）；
+ *   3. 完成帧在 `transition:none` 下先提交新 CSS 并触发样式计算，再移除临时层并恢复 CSS；
+ *   4. prefers-reduced-motion / 首次应用 / 无旧图 / 视频 / 场景 → 直接切换。
  * 状态（lastUrl / fade timer）挂在 targetWindow 上按窗口隔离。
  */
 export const IMAGE_FADE_JS = `
 var BGC_FADE_FRAME_MS = 16;
-var BGC_FADE_FRAMES = 12;
+var BGC_FADE_FRAMES = 10;
 function bgcExtractImageUrl(css) {
     try {
         var m = new RegExp("${BACKGROUND_IMAGE_URL_REGEX_EMBEDDED}", "i").exec(css);
@@ -156,7 +151,7 @@ function bgcApplyStyleWithFade(targetWindow, style, css) {
         layer.style.opacity = '0';
         if (doc.body) { void doc.body.offsetHeight; }
         var frame = 0;
-        var frames = 10;
+        var frames = BGC_FADE_FRAMES;
         var targetOpacityNumber = parseFloat(targetOpacity);
         if (!isFinite(targetOpacityNumber)) { targetOpacityNumber = 1; }
         targetWindow.__bgcPendingCss = css;
@@ -186,7 +181,7 @@ function bgcApplyStyleWithFade(targetWindow, style, css) {
                 style.textContent = css;
                 return;
             }
-            targetWindow.__bgcFadeTimer = setTimeout(step, 16);
+            targetWindow.__bgcFadeTimer = setTimeout(step, BGC_FADE_FRAME_MS);
         };
         step();
     } catch (e) {

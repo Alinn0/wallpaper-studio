@@ -70,6 +70,8 @@ let pageRequested = false;
 let pageAttempts = 0;
 let pageError = '';
 let pageWaiters: Array<() => void> = [];
+let unsubscribePageReply: (() => void) | null = null;
+let pageRetryTimer: number | null = null;
 
 let frame: HTMLIFrameElement | null = null;
 let frameReadyPromise: Promise<void> | null = null;
@@ -144,34 +146,47 @@ function requestPageUri(): Promise<string> {
         pageWaiters.push(() => resolve(pageUri));
         if (pageRequested) { return; }
         pageRequested = true;
-        bridge.on('scenePreviewPage', (data: any) => {
-            const uri = typeof data?.uri === 'string' ? data.uri : '';
-            pageUri = uri;
-            if (typeof data?.nonce === 'string') { pageNonce = data.nonce; }
-            if (!uri && typeof data?.error === 'string') { pageError = data.error; }
-            if (data?.regenerated === true) {
-                // The URI is stable, but the generated HTML may contain a new
-                // WebWallGL bundle or scene script.
-                pageHtml = '';
-                releaseFrame();
-            }
-            const waiters = pageWaiters;
-            pageWaiters = [];
-            waiters.forEach(fn => fn());
-            if (!uri) {
-                // Allow a later preview request to ask the extension again
-                // after a transient generation or resource-root failure.
-                pageRequested = false;
-                pageAttempts = 0;
-            }
-        });
+        if (!unsubscribePageReply) {
+            unsubscribePageReply = bridge.on('scenePreviewPage', (data: any) => {
+                const uri = typeof data?.uri === 'string' ? data.uri : '';
+                pageUri = uri;
+                if (typeof data?.nonce === 'string') { pageNonce = data.nonce; }
+                if (!uri && typeof data?.error === 'string') { pageError = data.error; }
+                if (data?.regenerated === true) {
+                    // The URI is stable, but the generated HTML may contain a new
+                    // WebWallGL bundle or scene script.
+                    pageHtml = '';
+                    releaseFrame();
+                }
+                if (pageRetryTimer !== null) {
+                    window.clearInterval(pageRetryTimer);
+                    pageRetryTimer = null;
+                }
+                const waiters = pageWaiters;
+                pageWaiters = [];
+                waiters.forEach(fn => fn());
+                if (!uri) {
+                    // Allow a later preview request to ask the extension again
+                    // after a transient generation or resource-root failure.
+                    pageRequested = false;
+                    pageAttempts = 0;
+                }
+            });
+        }
         // 应答也可能丢（面板刚挂载就发问，扩展还没把应答路由回来）。重问是幂等的：
         // 扩展侧有 ensured 缓存和 stamp 比对，重复请求不会重复生成 1.5MB 页面。
         bridge.post({ type: 'scenePreviewPage' });
-        const retry = window.setInterval(() => {
-            if (!pageWaiters.length) { window.clearInterval(retry); return; }
+        if (pageRetryTimer !== null) {
+            window.clearInterval(pageRetryTimer);
+            pageRetryTimer = null;
+        }
+        pageRetryTimer = window.setInterval(() => {
+            if (!pageWaiters.length) {
+                if (pageRetryTimer !== null) { window.clearInterval(pageRetryTimer); pageRetryTimer = null; }
+                return;
+            }
             if (pageAttempts >= PAGE_URI_MAX_REQUESTS) {
-                window.clearInterval(retry);
+                if (pageRetryTimer !== null) { window.clearInterval(pageRetryTimer); pageRetryTimer = null; }
                 pageRequested = false;
                 pageAttempts = 0;
                 pageError = pageError || '扩展未能在限定时间内准备场景预览页';
@@ -600,6 +615,14 @@ export function disposeScenePreviewRuntime() {
     pageHtml = '';
     pageRequested = false;
     pageAttempts = 0;
+    if (pageRetryTimer !== null) {
+        window.clearInterval(pageRetryTimer);
+        pageRetryTimer = null;
+    }
+    if (unsubscribePageReply) {
+        unsubscribePageReply();
+        unsubscribePageReply = null;
+    }
     const waiters = pageWaiters;
     pageWaiters = [];
     waiters.forEach(resolve => resolve());

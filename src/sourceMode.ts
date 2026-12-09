@@ -2,9 +2,16 @@ import * as fs from 'fs';
 import { mutateState } from './stateMutation';
 import * as path from 'path';
 import {
-    DEFAULT_WALLPAPER_CONFIG,
+    FOLDER_REMOVED_KEY,
+    LOCAL_FILES_KEY,
+    SOURCE_MODE_KEY,
+    WALLPAPER_CONFIG_KEY,
     WALLPAPER_PLAYLIST_KEY,
-    WALLPAPER_USER_KEY,
+    WALLPAPER_USER_KEY
+} from './storageKeys';
+export { FOLDER_REMOVED_KEY, LOCAL_FILES_KEY, SOURCE_MODE_KEY } from './storageKeys';
+import {
+    DEFAULT_WALLPAPER_CONFIG,
     hasWallpaperConfig,
     readCachedWallpaperPlaylist,
     readRemovedWallpapers,
@@ -43,7 +50,7 @@ export function normalizeSourceMode(value: unknown): SourceMode {
 /** 当前来源模式（唯一真源）。 */
 export function getSourceMode(): SourceMode {
     try {
-        return normalizeSourceMode(getContext().globalState.get<string>('wallpaperStudioSourceMode'));
+        return normalizeSourceMode(getContext().globalState.get<string>(SOURCE_MODE_KEY));
     } catch {
         return DEFAULT_SOURCE_MODE;
     }
@@ -51,7 +58,7 @@ export function getSourceMode(): SourceMode {
 
 export async function setSourceMode(mode: SourceMode, shouldPersist: () => boolean = () => true): Promise<void> {
     const context = getContext();
-    await mutateState(context.globalState, 'wallpaperStudioSourceMode', DEFAULT_SOURCE_MODE,
+    await mutateState(context.globalState, SOURCE_MODE_KEY, DEFAULT_SOURCE_MODE,
         current => shouldPersist() ? mode : current);
 }
 
@@ -60,7 +67,7 @@ export function isWallpaperModeActive(): boolean {
     if (getSourceMode() !== 'wallpaper') { return false; }
     try {
         const configPath = getContext().globalState.get<string>(
-            'wallpaperStudioWallpaperConfig',
+            WALLPAPER_CONFIG_KEY,
             DEFAULT_WALLPAPER_CONFIG
         );
         return hasWallpaperConfig(configPath);
@@ -82,7 +89,7 @@ export function getWallpaperCandidates(): string[] {
     try {
         const context = getContext();
         const configPath = context.globalState.get<string>(
-            'wallpaperStudioWallpaperConfig',
+            WALLPAPER_CONFIG_KEY,
             DEFAULT_WALLPAPER_CONFIG
         );
         if (!hasWallpaperConfig(configPath)) { return []; }
@@ -109,7 +116,7 @@ export function getFolderCandidates(): string[] {
     const folder = currentFolder();
     try {
         if (!folder || !fs.statSync(folder).isDirectory()) { return []; }
-        const removed = getContext().globalState.get<string[]>('wallpaperStudioFolderRemoved', []) || [];
+        const removed = getContext().globalState.get<string[]>(FOLDER_REMOVED_KEY, []) || [];
         return fs.readdirSync(folder, { withFileTypes: true })
             .filter(entry => entry.isFile() && isSupportedMedia(entry.name))
             .map(entry => path.join(folder, entry.name))
@@ -120,8 +127,6 @@ export function getFolderCandidates(): string[] {
 }
 
 /** Explicitly imported files form a library, never a playback history. */
-export const LOCAL_FILES_KEY = 'wallpaperStudioLocalFiles';
-
 export function getLocalFiles(): string[] {
     const stored = getContext().globalState.get<unknown>(LOCAL_FILES_KEY, []);
     if (!Array.isArray(stored)) { return []; }

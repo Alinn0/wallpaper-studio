@@ -4,6 +4,7 @@
  * 保证安装/卸载对同一份标记的理解一致。
  */
 
+export const EXTENSION_ID = 'Alin0907.wallpaper-studio';
 export const EXT_NAME = 'wallpaperStudio';
 export const CUSTOM_CSS_FILE_PREFIX = 'css-wallpaper-studio';
 export const CUSTOM_JS_FILE_NAME = 'js-wallpaper-studio.js';
@@ -11,6 +12,11 @@ export const CUSTOM_WEBWALLGL_FILE_NAME = 'wallpaper-studio-webwallgl.js';
 export const CUSTOM_SCENE_HTML_FILE_NAME = 'wallpaper-studio-scene.html';
 export const CUSTOM_SCENE_JS_FILE_NAME = 'wallpaper-studio-scene.js';
 export const CUSTOM_ASSET_DIR_NAME = 'wallpaper-studio-assets';
+export const SCENE_CONFIG_START = '/*wallpaper-studio-scene-start*/';
+export const SCENE_CONFIG_END = '/*wallpaper-studio-scene-end*/';
+export const VIDEO_CONFIG_START = '/*wallpaper-studio-video-start*/';
+export const VIDEO_CONFIG_END = '/*wallpaper-studio-video-end*/';
+export const RELOAD_TRIGGER_PREFIX = 'wallpaper-studio-reload-trigger';
 export const CSP_MEDIA_PATCH_START = '/*wallpaper-studio-media-csp-start*/';
 export const CSP_MEDIA_PATCH_END = '/*wallpaper-studio-media-csp-end*/';
 export const CSP_IMAGE_PATCH_START = '/*wallpaper-studio-image-csp-start*/';
@@ -26,6 +32,13 @@ export const CODE_SERVER_WORKBENCH_SCRIPT_RE =
 
 export function escapeRegExp(value: string): string {
     return value.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+}
+
+/** Serialize JSON safely for embedding inside a JS template literal or CSS comment block. */
+export function escapeJsonForTemplate(value: unknown): string {
+    return JSON.stringify(value)
+        .replace(/`/g, '\\`')
+        .replace(/\$\{/g, '\\${');
 }
 
 const PATCH_BLOCK_RE = new RegExp(

@@ -1,4 +1,4 @@
-﻿'use strict';
+'use strict';
 require('./test-env');
 const assert = require('assert').strict;
 const fs = require('fs');
@@ -16,6 +16,7 @@ const vue = { ref: value => ({ value }), reactive: value => value, computed: fn 
     watch() {}, onMounted() {}, onUpdated() {}, onUnmounted() {}, nextTick: fn => Promise.resolve().then(fn) };
 const cacheSource = fs.readFileSync('webview/src/composables/useThumbnailCache.ts', 'utf8');
 const coverSource = fs.readFileSync('webview/src/composables/useProjectCover.ts', 'utf8');
+const thumbnailSource = fs.readFileSync('webview/src/utils/thumbnail.ts', 'utf8');
 async function main() {
     const cache = load(cacheSource, { vue });
     const disk = new Map(), images = [], sizes = [], timers = new Set();
@@ -29,7 +30,8 @@ async function main() {
         const canvas = { getContext: () => ({ drawImage: () => sizes.push([canvas.width, canvas.height]) }), toDataURL: () => 'data:image/jpeg;base64,Y292ZXI=' };
         return canvas;
     } }, setTimeout: fn => { timers.add(fn); return fn; }, clearTimeout: fn => timers.delete(fn) };
-    const covers = load(coverSource, { vue, './useThumbnailCache': cache }, browser);
+    const thumbnail = load(thumbnailSource, {}, browser);
+    const covers = load(coverSource, { vue, './useThumbnailCache': cache, '../utils/thumbnail': thumbnail }, browser);
     const controllers = Array.from({ length: 5 }, () => new AbortController());
     const jobs = controllers.map((c, i) => covers.requestProjectCover(`cover-${i}.jpg?v=1`, c.signal));
     await tick(); assert.equal(images.length, 3, 'at most three cover reads run concurrently');
@@ -48,7 +50,7 @@ async function main() {
     assert.equal(images.length, count, 'memory hit does not decode again');
     const freshCache = load(cacheSource, { vue });
     freshCache.setThumbnailReader(async keys => Object.fromEntries(keys.filter(k => disk.has(k)).map(k => [k, disk.get(k)])));
-    const reopened = load(coverSource, { vue, './useThumbnailCache': freshCache }, browser);
+    const reopened = load(coverSource, { vue, './useThumbnailCache': freshCache, '../utils/thumbnail': thumbnail }, browser);
     assert.ok(await reopened.requestProjectCover('cover-0.jpg?v=1', new AbortController().signal));
     assert.equal(images.length, count, 'reopened panel uses disk thumbnail without reading original cover');
     const changed = reopened.requestProjectCover('cover-0.jpg?v=2', new AbortController().signal);
@@ -84,6 +86,7 @@ async function main() {
         '../composables/useScenePreview': { useScenePreview: () => ({ previewOf: () => '', requestPreview: async () => { renders++; return 'frame'; } }) },
         '../constants': {}, '../../../src/mediaTypes': {},
         '../utils/media': { isVideoPath: s => s.includes('.mp4'), isWallpaperPkgPath: s => s.includes('.pkg') },
+        '../utils/thumbnail': thumbnail,
         '../composables/useThumbnailCache': { thumbnailView: () => ({}), ensureThumbnails: keys => { lookup.push(...keys); return Promise.resolve(); }, getThumbnail: () => '' },
         '../composables/useProjectCover': { getProjectCover: () => '', projectCoverKey: covers.projectCoverKey, requestProjectCover: async () => { reads++; return ''; } }
     }, { IntersectionObserver: class { constructor(fn) { intersect = fn; } observe(node) { observed.push(node); } unobserve() {} },
@@ -116,6 +119,7 @@ async function main() {
         '../composables/useScenePreview': { useScenePreview: () => ({ cacheKeys: () => ['scene:frame'], cancelPriority() {}, previewOf: () => 'old-scene-frame', requestPreview: async () => { homeRenders++; } }) },
         '../../../src/mediaTypes': { mediaPathKey: x => x },
         '../utils/media': { isVideoPath: s => s.includes('.mp4'), isWallpaperPkgPath: s => s.includes('.pkg') },
+        '../utils/thumbnail': thumbnail,
         '../composables/useThumbnailCache': { getThumbnail: () => '', setCurrentPreviewKeys() {}, thumbnailRevision: { value: 0 }, ensureThumbnails: async () => { homeReads++; } },
         '../composables/useProjectCover': { getProjectCover: covers.getProjectCover, projectCoverKey: covers.projectCoverKey, requestProjectCover: (source, signal) => new Promise(resolve => { pendingCover = { source, signal, resolve }; }) }
     }, { document: { hidden: false }, setTimeout: fn => { homeTimers.push(fn); return fn; }, clearTimeout() {} });

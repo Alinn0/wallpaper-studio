@@ -167,8 +167,7 @@ function applyWallpaperHandoff(w, css, video, scene) {
         if (!active() || request.done) return;
         request.done = true; clearTimeout(timer);
         applyStyle(w, css);
-        const cover = w.document.getElementById('wallpaper-studio-startup-cover');
-        if (cover) cover.remove();
+        clearStartupWallpaperCover(w);
         if (!video) applyVideo(w, null);
         if (!scene) disposeScene(w, true);
         else {

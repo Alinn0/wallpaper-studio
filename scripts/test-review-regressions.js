@@ -379,6 +379,68 @@ async function main() {
         assert.ok(!fs.existsSync(path.join(workbench, 'wallpaper-studio-assets')));
     });
 
+    await test('remote window UI extension keeps local scene WebSocket and cacheKey without remote port forwarding', async () => {
+        const root = path.join(process.env.WALLPAPER_STUDIO_DATA_DIR, 'remote-desktop-app');
+        const workbench = path.join(root, 'out/vs/workbench');
+        fs.mkdirSync(workbench, { recursive: true });
+        fs.writeFileSync(path.join(workbench, 'workbench.desktop.main.js'), '');
+        const makeCase = extensionKind => {
+            const forwarded = [];
+            const { FileDom } = load('out/FileDom.js', {
+                vscode: {
+                    env: {
+                        appRoot: root,
+                        appHost: 'desktop',
+                        uiKind: 1,
+                        remoteName: 'ssh-remote',
+                        asExternalUri: async uri => {
+                            forwarded.push(uri.value);
+                            return {
+                                scheme: 'http',
+                                with: ({ scheme }) => ({ toString: () => scheme + '://127.0.0.1:59999/forwarded' })
+                            };
+                        }
+                    },
+                    UIKind: { Desktop: 1, Web: 2 },
+                    ExtensionKind: { UI: 1, Workspace: 2 },
+                    Uri: { parse: value => ({ value }) }
+                },
+                './global': {
+                    getContext: () => ({
+                        extension: { extensionKind },
+                        globalState: { get: () => ({}) }
+                    })
+                },
+                './windowBackground': {},
+                './SudoPromptHelper': {},
+                './runtimeStore': { readRuntimeState: () => ({ workspacePaths: {} }) }
+            });
+            const object = Object.create(FileDom.prototype);
+            object.isWallpaperPkg = true;
+            object.imagePath = 'scene.pkg';
+            object.wallpaperPkgSourcePath = 'scene.pkg';
+            object.wallpaperSceneUrl = 'ws://127.0.0.1:43210/capability';
+            object.receiptUrl = 'ws://127.0.0.1:43210/receipt';
+            object.sceneCacheKey = 'a'.repeat(64);
+            object.imageOpacity = 0.5;
+            object.blur = 0;
+            object.blendModel = '';
+            object.sizeModel = 'cover';
+            object.workConfig = { get: (_k, d) => d };
+            return { object, forwarded };
+        };
+
+        const uiHost = makeCase(1);
+        assert.equal(await uiHost.object.externalAssetUrl('ws://127.0.0.1:43210/capability'), 'ws://127.0.0.1:43210/capability');
+        assert.deepEqual(uiHost.forwarded, [], 'UI extension in remote window must not forward local WebSocket via asExternalUri');
+        assert.ok(uiHost.object.getMediaCss().includes(`"cacheKey":"${'a'.repeat(64)}"`), 'UI extension keeps local scene startup cacheKey');
+
+        const workspaceHost = makeCase(2);
+        assert.equal(await workspaceHost.object.externalAssetUrl('ws://127.0.0.1:43210/capability'), 'ws://127.0.0.1:59999/forwarded');
+        assert.deepEqual(workspaceHost.forwarded, ['http://127.0.0.1:43210/capability']);
+        assert.ok(!workspaceHost.object.getMediaCss().includes('"cacheKey"'), 'remote workspace extension disables local IndexedDB cacheKey');
+    });
+
     await test('unchanged scene package is reused without rewriting the cached copy', async () => {
         const { copyWallpaperScenePackage } = require('../out/wallpaperScene');
         const source = path.join(process.env.WALLPAPER_STUDIO_DATA_DIR, 'sample.pkg');
@@ -401,6 +463,59 @@ async function main() {
             B.setMany([['c', 'data:image/jpeg;base64,Yw==']])]);
         const restored = await new ThumbnailStore(root).snapshot();
         assert.deepEqual(Object.keys(restored).sort(), ['a', 'b', 'c']);
+    });
+
+    await test('workbench runtime detaches pointerleave from documentElement and clears intervals with clearInterval', () => {
+        const { createWorkbenchRuntime } = require('../out/workbenchRuntime');
+        const code = createWorkbenchRuntime({
+            escapedDesktopUrl: 'file:///background.css', webCssPath: '', cssFileName: 'background.css',
+            workbenchJsName: 'workbench.js', relativePlaceholder: '__ROOT__',
+            bootstrapCssFileName: 'bootstrap.css', perWindowBackground: true, sharedCssToken: 'shared'
+        });
+        const attachFn = code.match(/function attachScenePointer\([\s\S]*?\n            \}/)[0];
+        const detachFn = code.match(/function detachScenePointer\([\s\S]*?\n            \}/)[0];
+        const rootEvents = new Set(), winEvents = new Set();
+        const root = {
+            addEventListener: type => rootEvents.add(type),
+            removeEventListener: type => rootEvents.delete(type)
+        };
+        const targetWindow = {
+            document: { documentElement: root },
+            addEventListener: type => winEvents.add(type),
+            removeEventListener: type => winEvents.delete(type)
+        };
+        const box = { queueScenePointer() {} };
+        vm.runInNewContext(attachFn + '\n' + detachFn, box);
+        const state = {};
+        box.attachScenePointer(targetWindow, state);
+        assert.ok(rootEvents.has('mouseleave') && rootEvents.has('pointerleave'));
+        box.detachScenePointer(targetWindow, state);
+        assert.equal(rootEvents.size, 0, 'both mouseleave and pointerleave must detach from documentElement');
+        assert.equal(winEvents.size, 0, 'window pointer listeners must detach cleanly');
+        assert.ok(code.includes('this.intervals.forEach(id => clearInterval(id))'), 'dispose clears intervals with clearInterval');
+    });
+
+    await test('useStore revision tracking suppresses stale echoes and unlocks on matching ackRevision', () => {
+        const ts = require('typescript');
+        const source = fs.readFileSync('webview/src/composables/useStore.ts', 'utf8');
+        const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText;
+        const mod = { exports: {} };
+        vm.runInNewContext(compiled, {
+            module: mod,
+            exports: mod.exports,
+            require: name => {
+                if (name === 'vue') { return { reactive: value => value }; }
+                if (name === './useBridge') { return { useBridge: () => ({ getState: () => ({}), patchState() {} }) }; }
+                throw Error(name);
+            }
+        });
+        const store = mod.exports;
+        store.config.opacity = 0.65;
+        const rev = store.nextRevision('config', 'opacity');
+        store.applyState({ config: { opacity: 0.2 } }, rev - 1);
+        assert.equal(store.config.opacity, 0.65, 'stale host echo must not overwrite in-flight revision');
+        store.applyState({ config: { opacity: 0.7 } }, rev);
+        assert.equal(store.config.opacity, 0.7, 'acknowledged revision immediately allows host updates');
     });
     console.log(`Review regressions: ${failures} failed.`);
     process.exitCode = failures ? 1 : 0;

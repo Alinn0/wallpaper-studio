@@ -2,15 +2,15 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { CACHE_ROOT } from './cachePaths';
 import { atomicWriteTextSync } from './atomicWrite';
-import { WallpaperEntry } from './wallpaperEngine';
+import { fileStatSignature } from './jsonFileStore';
+import { WallpaperEntry } from './wallpaperTypes';
 
 const file = path.join(CACHE_ROOT, 'playlist-cache.json');
 let generation = 0;
 
 function stamp(target: string): string {
     try {
-        const s = fs.statSync(target);
-        return `${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
+        return fileStatSignature(fs.statSync(target));
     } catch { return 'missing'; }
 }
 

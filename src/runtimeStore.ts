@@ -1,12 +1,14 @@
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 import { getContext } from './global';
-import * as lockfile from 'proper-lockfile';
 import { atomicWriteTextSync } from './atomicWrite';
+import { resolveDataDir } from './cachePaths';
 import { createEvent } from './events';
+import { watchJsonFile, withJsonFileLock } from './jsonFileStore';
+import { LEGACY_GLOBAL_STATE_KEYS } from './storageKeys';
+export { LEGACY_GLOBAL_STATE_KEYS } from './storageKeys';
 
-export const RUNTIME_FILE = path.join(process.env.WALLPAPER_STUDIO_DATA_DIR || path.join(os.homedir(), '.wallpaper-studio'), 'runtime.json');
+export const RUNTIME_FILE = path.join(resolveDataDir(), 'runtime.json');
 
 export interface RuntimeState {
     version: number;
@@ -110,13 +112,7 @@ export function readRuntimeState(): RuntimeState {
 /** Mutate and persist runtime state. Failed writes are not reflected in the cache. */
 export async function updateRuntimeState(mutator: (state: RuntimeState) => void): Promise<boolean> {
     try {
-        fs.mkdirSync(path.dirname(RUNTIME_FILE), { recursive: true });
-        const release = await lockfile.lock(RUNTIME_FILE, {
-            realpath: false,
-            retries: { retries: 8, minTimeout: 25, maxTimeout: 250 },
-            stale: 5000
-        });
-        try {
+        return await withJsonFileLock(RUNTIME_FILE, () => {
             const disk = readDisk();
             if (!disk && fs.existsSync(RUNTIME_FILE)) { throw new Error('Runtime state is not valid JSON'); }
             const latest = disk || normalize(cache || readLegacyState());
@@ -126,9 +122,7 @@ export async function updateRuntimeState(mutator: (state: RuntimeState) => void)
             lastRuntimeText = JSON.stringify(latest);
             runtimeChanges.fire({ external: false });
             return true;
-        } finally {
-            await release();
-        }
+        }, { retries: 8, stale: 5000, fsImpl: fs });
     } catch (error) {
         console.warn('[WallpaperStudio] Failed to lock runtime state:', error);
         return false;
@@ -143,7 +137,7 @@ export async function clearRuntimeState(): Promise<boolean> {
 
 export function startRuntimeSync(): { dispose(): void } {
     lastRuntimeText = JSON.stringify(readRuntimeState());
-    const listener = () => {
+    return watchJsonFile(RUNTIME_FILE, () => {
         const disk = readDisk();
         if (!disk) { return; }
         const text = JSON.stringify(disk);
@@ -151,34 +145,20 @@ export function startRuntimeSync(): { dispose(): void } {
         lastRuntimeText = text;
         cache = disk;
         runtimeChanges.fire({ external: true });
-    };
-    fs.watchFile(RUNTIME_FILE, { interval: 500, persistent: false }, listener);
-    return { dispose: () => fs.unwatchFile(RUNTIME_FILE, listener) };
+    }, { interval: 500, fsImpl: fs });
 }
 
 /** Remove records written by versions that used global/session-scoped images. */
 export async function clearLegacyImageRecords(): Promise<void> {
     const state = getContext().globalState;
-    for (const key of [
-        'wallpaperStudioRecentImages',
-        'wallpaperStudioDefaultModeWallpaper',
-        'wallpaperStudioWallpaperEnabled',
-        'wallpaperStudioOnlineFolder',
-        'wallpaperStudioOnlineImageList',
-        'wallpaperStudioSingleImageSource',
-        'wallpaperStudio.windowOpacity',
-        'wallpaperStudio.workspaceOpacity',
-        'wallpaperStudio.windowBlur',
-        'wallpaperStudio.workspaceBlur',
-        'wallpaperStudio.globalImage',
-        'wallpaperStudio.windowImages',
-        'wallpaperStudio.workspaceImages'
-    ]) {
+    for (const key of LEGACY_GLOBAL_STATE_KEYS) {
+        if (key === 'wallpaperStudio.workspacePaths' || key === 'wallpaperStudioCacheReset20261101-v2') {
+            continue;
+        }
         if (state.get<unknown>(key) !== undefined) {
             await state.update(key, undefined);
         }
     }
-
 }
 
 /** Remove workspace image entries that have no folder metadata in the new format. */

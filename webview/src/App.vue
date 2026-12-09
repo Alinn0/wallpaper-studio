@@ -195,19 +195,19 @@ watch(active, (value) => {
     if (value === 'local') { bridge.post({ type: 'loadGallery' }); }
 });
 
-bridge.on('state', (data: any) => {
+bridge.on('state', (data) => {
     const payload = data?.data ?? {};
     if (payload.locale && !userLocaleOverride.value) { setLocale(payload.locale); }
-    applyState(payload);
+    applyState(payload, data?.ackRevision);
 });
 
-bridge.on('wallpaper-loading', (data: any) => {
+bridge.on('wallpaper-loading', (data) => {
     state.wallpaperLoading = data?.loading === true;
     state.wallpaperLoaded = Number(data?.loaded) || 0;
     state.wallpaperTotal = Number(data?.total) || 0;
 });
 
-bridge.on('navigate', (data: any) => {
+bridge.on('navigate', (data) => {
     const t = data?.tab;
     // Map legacy tab names from extension to new keys
     const map: Record<string, string> = { gallery: 'local', menu: 'home' };
@@ -253,8 +253,8 @@ onUnmounted(() => {
     toastTimers.clear();
 });
 
-bridge.on('toast', (data: any) => {
-    pushToast(String(data?.text || ''), (data?.level as ToastItem['level']) || 'info');
+bridge.on('toast', (data) => {
+    pushToast(String(data?.text || ''), data?.level || 'info');
 });
 
 // 缩略图跨重启复用：扩展侧持久化的首帧直接填充面板缓存，不再重新渲染。
@@ -267,14 +267,14 @@ setThumbnailReader(keys => new Promise(resolve => {
     thumbnailRequests.set(requestId, data => { clearTimeout(timer); resolve(data); });
     bridge.post({ type: 'readThumbnails', keys, requestId });
 }));
-bridge.on('thumbnailLookup', (data: any) => {
+bridge.on('thumbnailLookup', (data) => {
     const resolve = thumbnailRequests.get(data.requestId);
     thumbnailRequests.delete(data.requestId);
     resolve?.(data.data || {});
 });
 (window as any).__wallpaperStudioThumbnailStats = thumbnailCacheStats;
-bridge.on('thumbnails', (data: any) => {
-    hydrateThumbnails(data?.data as Record<string, string> | undefined);
+bridge.on('thumbnails', (data) => {
+    hydrateThumbnails(data?.data);
 });
 
 onMounted(() => {

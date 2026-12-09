@@ -4,6 +4,7 @@ import * as path from 'path';
 import { atomicWriteTextSync } from './atomicWrite';
 import { SCENE_CACHE_DIR } from './cachePaths';
 import { acquireFileLock, checkCancellation, copyFileCancellable } from './cancellation';
+import { fileStatSignature } from './jsonFileStore';
 
 const WEBWALLGL_PLACEHOLDER = '__WALLPAPER_STUDIO_WEBWALLGL_BASE64__';
 const SCENE_PLACEHOLDER = '__WALLPAPER_STUDIO_SCENE_BASE64__';
@@ -121,8 +122,7 @@ async function useWallpaperScenePackage<T>(sourcePath: string, assetDirectory: s
         } catch { /* A missing/corrupt cache index is rebuilt from originals. */ }
         const source = path.resolve(sourcePath);
         const stat = await fs.promises.stat(source);
-        const signatureOf = (s: fs.Stats) => `${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
-        const signature = signatureOf(stat);
+        const signature = fileStatSignature(stat);
         const previous = records.find(r => r.source === source && r.signature === signature);
         const hash = previous?.hash || await hashFile(source, signal);
         const assetPath = path.join(assetDirectory, `wallpaper-scene-${hash}.pkg`);
@@ -132,7 +132,7 @@ async function useWallpaperScenePackage<T>(sourcePath: string, assetDirectory: s
             const temporary = `${assetPath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
             try {
                 await copyFileCancellable(source, temporary, signal);
-                if (signatureOf(await fs.promises.stat(source)) !== signature || await hashFile(temporary, signal) !== hash) {
+                if (fileStatSignature(await fs.promises.stat(source)) !== signature || await hashFile(temporary, signal) !== hash) {
                     throw new Error('Scene package changed while preparing it; retry the wallpaper.');
                 }
                 await fs.promises.rename(temporary, assetPath);

@@ -4,38 +4,28 @@ import * as os from 'os';
 import * as path from 'path';
 import { VIDEO_EXTS } from './mediaTypes';
 import { normalizeComparablePath } from './pathComparison';
+import { fileStatSignature } from './jsonFileStore';
 import { playlistSnapshotKey, readPlaylistSnapshot, writePlaylistSnapshot, playlistDependencies, playlistSnapshotGeneration } from './playlistSnapshot';
+import {
+    WALLPAPER_PROPERTIES_KEY,
+    WALLPAPER_REMOVED_KEY
+} from './storageKeys';
+export {
+    WALLPAPER_CONFIG_KEY,
+    WALLPAPER_PLAYLIST_KEY,
+    WALLPAPER_PROPERTIES_KEY,
+    WALLPAPER_REMOVED_KEY,
+    WALLPAPER_USER_KEY
+} from './storageKeys';
+import { WallpaperEntry, WallpaperProperty } from './wallpaperTypes';
+export { WallpaperEntry, WallpaperProperty } from './wallpaperTypes';
 
 export const DEFAULT_WALLPAPER_CONFIG =
     'E:\\Games\\Steam\\steamapps\\common\\wallpaper_engine\\config.json';
-const REMOVED_KEY = 'wallpaperStudioWallpaperRemoved';
-const PROPERTIES_KEY = 'wallpaperStudioWallpaperProperties';
-/** 上次判定出的「当前壁纸引擎用户」，用于跨启动核验用户名是否变过。 */
-export const WALLPAPER_USER_KEY = 'wallpaperStudioWallpaperUser';
-export const WALLPAPER_PLAYLIST_KEY = 'wallpaperStudioWallpaperPlaylist';
+const REMOVED_KEY = WALLPAPER_REMOVED_KEY;
+const PROPERTIES_KEY = WALLPAPER_PROPERTIES_KEY;
 /** 未登录 / 默认用户节点，例如 defaultuser100000。 */
 const DEFAULT_USER_PATTERN = /^defaultuser\d*$/i;
-
-export interface WallpaperEntry {
-    path: string;
-    title: string;
-    description: string;
-    preview: string;
-    sceneSource: string;
-    active: boolean;
-    properties: WallpaperProperty[];
-}
-
-export interface WallpaperProperty {
-    key: string;
-    type: string;
-    text: string;
-    value: unknown;
-    min?: number;
-    max?: number;
-    step?: number;
-    options?: Array<{ label: string; value: string }>;
-}
 
 function normalize(value: string): string {
     return normalizeComparablePath(value);
@@ -219,15 +209,7 @@ function resolvePackagePath(value: string, configPath: string, root: any): strin
         try {
             const resolved = resolveWallpaperMediaPath(candidate);
             if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
-                return resolveWallpaperMediaPath(resolved);
-            }
-            if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
-                const scene = path.join(resolved, 'scene.pkg');
-                if (fs.existsSync(scene) && fs.statSync(scene).isFile()) { return scene; }
-            }
-            if (path.basename(resolved).toLowerCase() === 'project.json') {
-                const scene = path.join(path.dirname(resolved), 'scene.pkg');
-                if (fs.existsSync(scene) && fs.statSync(scene).isFile()) { return scene; }
+                return resolved;
             }
         } catch {
             // Ignore malformed or inaccessible playlist entries and continue.
@@ -284,8 +266,13 @@ export function isSupportedWallpaperKind(kind: WallpaperKind): boolean {
     return kind === 'scene' || kind === 'video';
 }
 
-/** project.json 解析缓存：pushState 频繁触发，避免每次都同步读盘 + JSON.parse。 */
-const projectInfoCache = new Map<string, { mtimeMs: number; info: ProjectInfo }>();
+/** project.json 统一解析缓存（含元数据与引擎声明），避免重复 stat/read/JSON.parse。 */
+interface CachedProjectJson {
+    signature: string;
+    info: ProjectInfo;
+    declaration?: WallpaperProjectDeclaration;
+}
+const projectJsonCache = new Map<string, CachedProjectJson>();
 const PROJECT_CACHE_LIMIT = 400;
 
 /** 项目属性的 `text` 里允许出现 `<small>` 之类的内联标记，统一去掉再展示。 */
@@ -390,109 +377,70 @@ const DECLARATION_FIELDS = [
     'text', 'min', 'max', 'step', 'precision', 'fraction', 'options', 'order', 'index', 'condition'
 ] as const;
 
-const declarationCache = new Map<string, { mtimeMs: number; declaration?: WallpaperProjectDeclaration }>();
-
 /**
  * 清空项目元数据缓存，让下一次读取真正回盘。
  *
  * 「重新读取配置」按钮要看到用户刚改过的 project.json（标题、类型、属性、
- * 入口文件），而这两个缓存按 mtime 命中 —— 同一秒内改文件时 mtime 可能不变，
- * 于是仍然返回旧结果。这里直接清空，保证读到的是磁盘上的当前内容。
+ * 入口文件），直接清空缓存保证读到磁盘上的当前内容。
  */
 export function clearWallpaperProjectCache(): void {
-    projectInfoCache.clear();
-    declarationCache.clear();
+    projectJsonCache.clear();
 }
 
-/**
- * 把 project.json 的 `general.properties` 原样整理成引擎可用的声明。
- *
- * 这一步是实时更新的关键：WebWallGL 的 `parseScene()` 用 `project.general.properties`
- * 建立属性表，`setProperties()` 推来的值只有在属性表里存在声明时才会写回
- * scene.json 的 `{user: ...}` 绑定。只给 `{type:'scene', file:'scene.json'}`
- * 时属性表为空，值只会进脚本环境，画面完全不变。
- */
-export function getWallpaperProjectDeclaration(filePath: string): WallpaperProjectDeclaration | undefined {
-    if (!filePath || /^(https?|data):/i.test(filePath)) { return undefined; }
-    const packagePath = resolveWallpaperMediaPath(filePath);
-    const projectPath = path.join(path.dirname(packagePath), 'project.json');
-    let mtimeMs = 0;
-    try {
-        mtimeMs = fs.statSync(projectPath).mtimeMs;
-        const cached = declarationCache.get(projectPath);
-        if (cached && cached.mtimeMs === mtimeMs) { return cached.declaration; }
-    } catch {
-        return undefined;
-    }
-
-    let declaration: WallpaperProjectDeclaration | undefined;
-    try {
-        const project = readJson(projectPath);
-        const raw = project?.general?.properties;
-        if (raw && typeof raw === 'object') {
-            const properties: Record<string, Record<string, unknown>> = {};
-            for (const [name, value] of Object.entries(raw as Record<string, any>)) {
-                if (!value || typeof value !== 'object') { continue; }
-                const entry: Record<string, unknown> = {};
-                const type = typeof value.type === 'string' ? value.type.trim().toLowerCase() : '';
-                if (!type) { continue; }
-                entry.type = type;
-                if (value.value !== undefined) { entry.value = value.value; }
-                for (const field of DECLARATION_FIELDS) {
-                    const fieldValue = value[field];
-                    if (fieldValue === undefined) { continue; }
-                    if (field === 'options') {
-                        if (!Array.isArray(fieldValue)) { continue; }
-                        const options = fieldValue
-                            .filter((option: any) => option && typeof option === 'object')
-                            .map((option: any) => ({
-                                label: String(option.label ?? option.value ?? ''),
-                                value: String(option.value ?? option.label ?? '')
-                            }));
-                        if (options.length) { entry.options = options; }
-                    } else if (typeof fieldValue === 'number' && Number.isFinite(fieldValue)) {
-                        entry[field] = fieldValue;
-                    } else if (typeof fieldValue === 'string' && fieldValue.trim()) {
-                        entry[field] = fieldValue.trim().slice(0, 500);
-                    }
-                }
-                properties[name] = entry;
-            }
-            if (Object.keys(properties).length) {
-                // `file` 必须是松散工程入口（.json）；指向 .pkg 时按 scene.json 处理，
-                // 与参考实现的归一化一致，否则引擎会走错误的资源装配分支。
-                const rawFile = typeof project.file === 'string' ? project.file.trim() : '';
-                const file = /\.json$/i.test(rawFile) ? rawFile.replace(/^\.?\//, '') : 'scene.json';
-                const title = typeof project.title === 'string' && project.title.trim()
-                    ? stripMarkup(project.title)
-                    : undefined;
-                declaration = {
-                    type: 'scene',
-                    file,
-                    ...(title ? { title } : {}),
-                    general: { properties }
-                };
+function buildProjectDeclaration(project: any): WallpaperProjectDeclaration | undefined {
+    const raw = project?.general?.properties;
+    if (!raw || typeof raw !== 'object') { return undefined; }
+    const properties: Record<string, Record<string, unknown>> = {};
+    for (const [name, value] of Object.entries(raw as Record<string, any>)) {
+        if (!value || typeof value !== 'object') { continue; }
+        const entry: Record<string, unknown> = {};
+        const type = typeof value.type === 'string' ? value.type.trim().toLowerCase() : '';
+        if (!type) { continue; }
+        entry.type = type;
+        if (value.value !== undefined) { entry.value = value.value; }
+        for (const field of DECLARATION_FIELDS) {
+            const fieldValue = value[field];
+            if (fieldValue === undefined) { continue; }
+            if (field === 'options') {
+                if (!Array.isArray(fieldValue)) { continue; }
+                const options = fieldValue
+                    .filter((option: any) => option && typeof option === 'object')
+                    .map((option: any) => ({
+                        label: String(option.label ?? option.value ?? ''),
+                        value: String(option.value ?? option.label ?? '')
+                    }));
+                if (options.length) { entry.options = options; }
+            } else if (typeof fieldValue === 'number' && Number.isFinite(fieldValue)) {
+                entry[field] = fieldValue;
+            } else if (typeof fieldValue === 'string' && fieldValue.trim()) {
+                entry[field] = fieldValue.trim().slice(0, 500);
             }
         }
-    } catch {
-        declaration = undefined;
+        properties[name] = entry;
     }
-
-    if (declarationCache.size >= PROJECT_CACHE_LIMIT) {
-        const oldest = declarationCache.keys().next().value;
-        if (oldest) { declarationCache.delete(oldest); }
-    }
-    declarationCache.set(projectPath, { mtimeMs, declaration });
-    return declaration;
+    if (!Object.keys(properties).length) { return undefined; }
+    // `file` 必须是松散工程入口（.json）；指向 .pkg 时按 scene.json 处理，
+    // 与参考实现的归一化一致，否则引擎会走错误的资源装配分支。
+    const rawFile = typeof project.file === 'string' ? project.file.trim() : '';
+    const file = /\.json$/i.test(rawFile) ? rawFile.replace(/^\.?\//, '') : 'scene.json';
+    const title = typeof project.title === 'string' && project.title.trim()
+        ? stripMarkup(project.title)
+        : undefined;
+    return {
+        type: 'scene',
+        file,
+        ...(title ? { title } : {}),
+        general: { properties }
+    };
 }
 
-function getProjectInfo(packagePath: string): ProjectInfo {
+function loadProjectJsonRecord(packagePath: string): CachedProjectJson | undefined {
     const directory = path.dirname(packagePath);
     const projectPath = path.join(directory, 'project.json');
     try {
-        const stat = fs.statSync(projectPath);
-        const cached = projectInfoCache.get(projectPath);
-        if (cached && cached.mtimeMs === stat.mtimeMs) { return cached.info; }
+        const signature = fileStatSignature(fs.statSync(projectPath));
+        const cached = projectJsonCache.get(projectPath);
+        if (cached && cached.signature === signature) { return cached; }
         const project = readJson(projectPath);
         const previewName = typeof project.preview === 'string' ? project.preview : 'preview.jpg';
         const projectTitle = typeof project.title === 'string' ? stripMarkup(project.title) : '';
@@ -505,15 +453,40 @@ function getProjectInfo(packagePath: string): ProjectInfo {
             projectType: typeof project.type === 'string' ? project.type.trim() : '',
             entryFile: typeof project.file === 'string' ? project.file.trim() : ''
         };
-        if (projectInfoCache.size >= PROJECT_CACHE_LIMIT) {
-            const oldest = projectInfoCache.keys().next().value;
-            if (oldest) { projectInfoCache.delete(oldest); }
+        const record: CachedProjectJson = {
+            signature,
+            info,
+            declaration: buildProjectDeclaration(project)
+        };
+        if (projectJsonCache.size >= PROJECT_CACHE_LIMIT) {
+            const oldest = projectJsonCache.keys().next().value;
+            if (oldest) { projectJsonCache.delete(oldest); }
         }
-        projectInfoCache.set(projectPath, { mtimeMs: stat.mtimeMs, info });
-        return info;
+        projectJsonCache.set(projectPath, record);
+        return record;
     } catch {
-        return { title: path.basename(directory), description: '', preview: path.join(directory, 'preview.jpg'), properties: [], projectType: '', entryFile: '' };
+        return undefined;
     }
+}
+
+/**
+ * 把 project.json 的 `general.properties` 原样整理成引擎可用的声明。
+ *
+ * 这一步是实时更新的关键：WebWallGL 的 `parseScene()` 用 `project.general.properties`
+ * 建立属性表，`setProperties()` 推来的值只有在属性表里存在声明时才会写回
+ * scene.json 的 `{user: ...}` 绑定。只给 `{type:'scene', file:'scene.json'}`
+ * 时属性表为空，值只会进脚本环境，画面完全不变。
+ */
+export function getWallpaperProjectDeclaration(filePath: string): WallpaperProjectDeclaration | undefined {
+    if (!filePath || /^(https?|data):/i.test(filePath)) { return undefined; }
+    return loadProjectJsonRecord(resolveWallpaperMediaPath(filePath))?.declaration;
+}
+
+function getProjectInfo(packagePath: string): ProjectInfo {
+    const cached = loadProjectJsonRecord(packagePath);
+    if (cached) { return cached.info; }
+    const directory = path.dirname(packagePath);
+    return { title: path.basename(directory), description: '', preview: path.join(directory, 'preview.jpg'), properties: [], projectType: '', entryFile: '' };
 }
 
 /** Read just the current project's cached metadata, without loading the playlist. */
@@ -542,6 +515,49 @@ export function hasWallpaperConfig(configPath?: string): boolean {
     return !!configPath && fs.existsSync(configPath);
 }
 
+function resolvePlaylistItemEntry(wallpaperPath: string, removedKeys: Set<string>): WallpaperEntry | undefined {
+    const kind = classifyWallpaperPath(wallpaperPath);
+    // 只保留扩展能渲染的类型：场景包与视频。
+    // 网页壁纸（type=web / .html）和应用程序壁纸（type=application）一律不导入，
+    // 否则列表里会出现点了没反应、或者只能显示项目预览图的条目。
+    if (!isSupportedWallpaperKind(kind)) { return undefined; }
+    const info = getProjectInfo(wallpaperPath);
+    // 视频条目如果配置里给的是 project.json / 目录，用 project.file 指回真实媒体文件。
+    let mediaPath = wallpaperPath;
+    if (kind === 'video' && !VIDEO_EXTENSIONS.includes(path.extname(mediaPath).toLowerCase())) {
+        const candidate = info.entryFile
+            ? path.join(path.dirname(mediaPath), info.entryFile)
+            : '';
+        if (candidate && fs.existsSync(candidate)) { mediaPath = candidate; }
+    }
+    return {
+        path: mediaPath,
+        title: info.title,
+        description: info.description,
+        preview: fs.existsSync(info.preview) ? info.preview : '',
+        sceneSource: kind === 'scene' ? mediaPath : '',
+        active: !removedKeys.has(normalize(mediaPath)),
+        properties: info.properties
+    };
+}
+
+function dedupeWallpaperEntries(entries: WallpaperEntry[]): WallpaperEntry[] {
+    const seen = new Set<string>();
+    return entries.filter(entry => {
+        const key = normalize(entry.path);
+        if (seen.has(key)) { return false; }
+        seen.add(key);
+        return true;
+    });
+}
+
+function resolvePlaylistPaths(configPath: string, user?: string, playlistName?: string): string[] {
+    const root = readJson(configPath);
+    const owner = user ?? findActiveWallpaperUser(root, configPath)?.user ?? '';
+    return readUserPlaylist(root, owner, playlistName)
+        .map(item => resolvePackagePath(item, configPath, root));
+}
+
 /**
  * 读取播放列表。
  *
@@ -555,47 +571,17 @@ export function readWallpaperPlaylist(
     onProgress?: (loaded: number, total: number) => void,
     playlistName?: string
 ): WallpaperEntry[] {
-    const root = readJson(configPath);
-    const owner = user ?? findActiveWallpaperUser(root, configPath)?.user ?? '';
     const removedKeys = new Set(removed.map(normalize));
-    const paths = readUserPlaylist(root, owner, playlistName)
-        .map(item => resolvePackagePath(item, configPath, root));
+    const paths = resolvePlaylistPaths(configPath, user, playlistName);
     onProgress?.(0, paths.length);
     const entries: WallpaperEntry[] = [];
     for (const [index, wallpaperPath] of paths.entries()) {
         onProgress?.(index + 1, paths.length);
-        const kind = classifyWallpaperPath(wallpaperPath);
-        // 只保留扩展能渲染的类型：场景包与视频。
-        // 网页壁纸（type=web / .html）和应用程序壁纸（type=application）一律不导入，
-        // 否则列表里会出现点了没反应、或者只能显示项目预览图的条目。
-        if (!isSupportedWallpaperKind(kind)) { continue; }
-        const info = getProjectInfo(wallpaperPath);
-        // 视频条目如果配置里给的是 project.json / 目录，用 project.file 指回真实媒体文件。
-        let mediaPath = wallpaperPath;
-        if (kind === 'video' && !VIDEO_EXTENSIONS.includes(path.extname(mediaPath).toLowerCase())) {
-            const candidate = info.entryFile
-                ? path.join(path.dirname(mediaPath), info.entryFile)
-                : '';
-            if (candidate && fs.existsSync(candidate)) { mediaPath = candidate; }
-        }
-        entries.push({
-            path: mediaPath,
-            title: info.title,
-            description: info.description,
-            preview: fs.existsSync(info.preview) ? info.preview : '',
-            sceneSource: kind === 'scene' ? mediaPath : '',
-            active: !removedKeys.has(normalize(mediaPath)),
-            properties: info.properties
-        });
+        const entry = resolvePlaylistItemEntry(wallpaperPath, removedKeys);
+        if (entry) { entries.push(entry); }
     }
     if (!paths.length) { onProgress?.(0, 0); }
-    const seen = new Set<string>();
-    return entries.filter(entry => {
-        const key = normalize(entry.path);
-        if (seen.has(key)) { return false; }
-        seen.add(key);
-        return true;
-    });
+    return dedupeWallpaperEntries(entries);
 }
 
 /** 让出事件循环：解析期间必须能发出进度消息、让面板重绘。 */
@@ -631,47 +617,20 @@ export async function readWallpaperPlaylistAsync(
         if (cached) { onProgress?.(cached.length, cached.length); return cached; }
     }
     const started = playlistSnapshotGeneration();
-    const root = readJson(configPath);
-    const owner = user ?? findActiveWallpaperUser(root, configPath)?.user ?? '';
     const removedKeys = new Set(removed.map(normalize));
-    const paths = readUserPlaylist(root, owner, playlistName)
-        .map(item => resolvePackagePath(item, configPath, root));
+    const paths = resolvePlaylistPaths(configPath, user, playlistName);
     const dependencies = playlistDependencies(paths);
     const entries: WallpaperEntry[] = [];
     onProgress?.(0, paths.length);
 
     for (const [index, wallpaperPath] of paths.entries()) {
-        const kind = classifyWallpaperPath(wallpaperPath);
-        if (isSupportedWallpaperKind(kind)) {
-            const info = getProjectInfo(wallpaperPath);
-            let mediaPath = wallpaperPath;
-            if (kind === 'video' && !VIDEO_EXTENSIONS.includes(path.extname(mediaPath).toLowerCase())) {
-                const candidate = info.entryFile
-                    ? path.join(path.dirname(mediaPath), info.entryFile)
-                    : '';
-                if (candidate && fs.existsSync(candidate)) { mediaPath = candidate; }
-            }
-            entries.push({
-                path: mediaPath,
-                title: info.title,
-                description: info.description,
-                preview: fs.existsSync(info.preview) ? info.preview : '',
-                sceneSource: kind === 'scene' ? mediaPath : '',
-                active: !removedKeys.has(normalize(mediaPath)),
-                properties: info.properties
-            });
-        }
+        const entry = resolvePlaylistItemEntry(wallpaperPath, removedKeys);
+        if (entry) { entries.push(entry); }
         onProgress?.(index + 1, paths.length);
         await yieldToEventLoop();
     }
 
-    const seen = new Set<string>();
-    const result = entries.filter(entry => {
-        const key = normalize(entry.path);
-        if (seen.has(key)) { return false; }
-        seen.add(key);
-        return true;
-    });
+    const result = dedupeWallpaperEntries(entries);
     if (snapshotKey === playlistSnapshotKey(configPath, user, removed, playlistName)) {
         writePlaylistSnapshot(snapshotKey, result, dependencies, started);
     }

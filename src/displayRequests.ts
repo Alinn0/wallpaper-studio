@@ -4,6 +4,7 @@ import * as path from 'path';
 import { CACHE_ROOT } from './cachePaths';
 import { acquireFileLock, checkCancellation } from './cancellation';
 import { atomicWriteTextSync } from './atomicWrite';
+import { watchJsonFile } from './jsonFileStore';
 
 interface Pending { id: string; path: string; at: number; }
 const file = path.join(CACHE_ROOT, 'pending-loads.json');
@@ -65,7 +66,7 @@ export async function claimDisplayRequest(scope: string, source: string, signal:
 }
 
 export function startDisplayRequestSync(onChange: () => void = () => {}): { dispose(): void } {
-    const listener = () => {
+    const watcher = watchJsonFile(file, () => {
         try {
             const latest = read();
             for (const [id, request] of local) {
@@ -73,7 +74,6 @@ export function startDisplayRequestSync(onChange: () => void = () => {}): { disp
             }
             onChange();
         } catch (error) { console.warn('[WallpaperStudio] Pending request refresh skipped:', error); }
-    };
-    fs.watchFile(file, { interval: 250, persistent: false }, listener);
-    return { dispose: () => { fs.unwatchFile(file, listener); local.forEach(request => request.controller.abort()); } };
+    }, { interval: 250, fsImpl: fs });
+    return { dispose: () => { watcher.dispose(); local.forEach(request => request.controller.abort()); } };
 }

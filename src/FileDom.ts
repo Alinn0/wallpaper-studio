@@ -3,7 +3,7 @@ import * as path from 'path';
 import * as os from 'os';
 import * as crypto from 'crypto';
 import { URL as NodeURL } from 'url';
-import { commands, env, Uri, window, WorkspaceConfiguration, UIKind } from 'vscode';
+import { commands, env, ExtensionKind, extensions, Uri, window, WorkspaceConfiguration, UIKind } from 'vscode';
 import * as lockfile from 'proper-lockfile';
 import version from './version';
 import { SudoPromptHelper } from './SudoPromptHelper';
@@ -28,13 +28,28 @@ import {
     CUSTOM_SCENE_HTML_FILE_NAME,
     CUSTOM_SCENE_JS_FILE_NAME,
     CUSTOM_WEBWALLGL_FILE_NAME,
+    EXTENSION_ID,
+    EXT_NAME,
+    SCENE_CONFIG_END,
+    SCENE_CONFIG_START,
+    VIDEO_CONFIG_END,
+    VIDEO_CONFIG_START,
     clearPatchBlock,
+    escapeJsonForTemplate,
+    escapeRegExp,
     hasPatchBlock,
     patchMediaCsp,
     restoreMediaCsp,
     patchCodeServerWorkbenchHtml,
     clearCodeServerWorkbenchHtmlPatch
 } from './patchCleanup';
+import { createAssetUrlResolverJs } from './workbenchUrlResolve';
+import {
+    SystemType,
+    imageFileToDataUri,
+    removeFileWithElevation,
+    writeTextWithPermission as writeTextWithElevation
+} from './workbenchElevation';
 import { isWallpaperMpkgPath, isWallpaperPkgPath, validateWallpaperPkgFile } from './wallpaperPkg';
 import { buildWallpaperScenePage, copyWallpaperScenePackage, readWallpaperScenePackage } from './wallpaperScene';
 import { createRenderReceipt, registerWallpaperAsset, RenderReceipt } from './sceneTransport';
@@ -53,35 +68,14 @@ export {
 } from './backgroundError';
 
 /** CSS 里场景配置块的边界标记，注入端按同一对标记解析。 */
-const SCENE_BLOCK_RE = /\/\*wallpaper-studio-scene-start\*\/([\s\S]*?)\/\*wallpaper-studio-scene-end\*\//;
+const SCENE_BLOCK_RE = new RegExp(`${escapeRegExp(SCENE_CONFIG_START)}([\\s\\S]*?)${escapeRegExp(SCENE_CONFIG_END)}`);
 
-/**
- * 先直接写；明确的权限错误才提权复制这一个文件，不修改安装目录 ACL。
- * 自动轮播不触发提权提示，错误交由调度器记录和重试。
- */
+function workbenchLockPath(): string {
+    return path.join(os.tmpdir(), 'vscode-background.lock');
+}
+
 async function writeTextWithPermission(filePath: string, content: string, allowElevation = true): Promise<void> {
-    try {
-        await fse.writeFile(filePath, content, { encoding: 'utf-8' });
-        return;
-    } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (!allowElevation || (code !== 'EACCES' && code !== 'EPERM')) { throw error; }
-    }
-    // Elevate one concrete copy, preserving the installation directory ACL.
-    const temporary = path.join(os.tmpdir(), `wallpaper-studio-${crypto.randomBytes(12).toString('hex')}.tmp`);
-    try {
-        await fs.promises.writeFile(temporary, content, { encoding: 'utf8', mode: 0o644, flag: 'wx' });
-        if (os.type() === SystemType.WINDOWS) {
-            const literal = (value: string) => `'${value.replace(/'/g, "''")}'`;
-            const script = `Copy-Item -LiteralPath ${literal(temporary)} -Destination ${literal(filePath)} -Force -ErrorAction Stop`;
-            const encoded = Buffer.from(script, 'utf16le').toString('base64');
-            await SudoPromptHelper.exec(`powershell.exe -NoProfile -NonInteractive -EncodedCommand ${encoded}`);
-        } else {
-            await SudoPromptHelper.exec(`cp -f ${quoteShellPath(temporary)} ${quoteShellPath(filePath)}`);
-        }
-    } finally {
-        try { await fs.promises.unlink(temporary); } catch { /* Already removed or unavailable. */ }
-    }
+    await writeTextWithElevation(filePath, content, cmd => SudoPromptHelper.exec(cmd), allowElevation, os, fse);
 }
 
 /** 当前窗口实际生效的 CSS 文件与它的 token（loader 用它绑定自己的样式文件）。 */
@@ -105,7 +99,7 @@ export async function hasCachedBackgroundCss(imagePath: string): Promise<boolean
 export async function patchBackgroundAppearanceInCss(
     imagePath: string, opacity: number, blur: number, shouldApply: () => boolean
 ): Promise<boolean> {
-    const lockPath = path.join(os.tmpdir(), 'vscode-background.lock');
+    const lockPath = workbenchLockPath();
     const target = getActiveWindowCssFile().filePath;
     if (!(await fse.pathExists(lockPath))) { return false; }
     const release = await lockfile.lock(lockPath, { retries: { retries: 5, minTimeout: 25, maxTimeout: 100 }, stale: 20000 })
@@ -134,7 +128,7 @@ export async function patchBackgroundAppearanceInCss(
  */
 export async function patchScenePropertiesInCss(properties: Record<string, unknown>, imagePath?: string, shouldApply: () => boolean = () => true): Promise<boolean> {
     if (!properties || !Object.keys(properties).length) { return false; }
-    const lockPath = path.join(os.tmpdir(), 'vscode-background.lock');
+    const lockPath = workbenchLockPath();
     await fse.ensureFile(lockPath);
     const release = await acquireFileLock(lockPath);
     try {
@@ -166,11 +160,9 @@ export async function patchScenePropertiesInCss(properties: Record<string, unkno
         if (!config || typeof config !== 'object') { return match; }
         const merged = { ...(config.properties || {}), ...properties };
         if (JSON.stringify(merged) === JSON.stringify(config.properties || {})) { return match; }
-        const json = JSON.stringify({ ...config, properties: merged })
-            .replace(/`/g, '\\`')
-            .replace(/\$\{/g, '\\${');
+        const json = escapeJsonForTemplate({ ...config, properties: merged });
         changed = true;
-        return `/*wallpaper-studio-scene-start*/${json}/*wallpaper-studio-scene-end*/`;
+        return `${SCENE_CONFIG_START}${json}${SCENE_CONFIG_END}`;
     });
     if (!changed) { return true; }
     try {
@@ -308,6 +300,30 @@ const ADDITIONAL_BUNDLE_PATHS: { jsPath: string; bakPath: string }[] = (selected
 // when restoring files at extension removal time.
 export const ADDITIONAL_BUNDLE_RELATIVE_PATHS: string[] = (selectedWorkbench.additionalBundles ?? []).map((b) => b.relativePath);
 const IS_CODE_SERVER_TARGET = selectedWorkbench.name === 'code-server';
+
+/**
+ * 远程开发窗口（如 Remote - SSH / WSL / Dev Containers / Tunnels）中，
+ * `env.remoteName` 在本机 UI Extension Host 里同样非空。
+ * 只有扩展实际运行在远端 Workspace Extension Host 时，本地 `127.0.0.1` 端口
+ * 才位于远程服务器上，需要通过 `env.asExternalUri` 做远程端口转发。
+ */
+function isRemoteWorkspaceHost(): boolean {
+    if (!env.remoteName) { return false; }
+    const workspaceKind = ExtensionKind?.Workspace ?? 2;
+    try {
+        const ctx = typeof getContext === 'function' ? getContext() : undefined;
+        const kind = ctx?.extension?.extensionKind
+            ?? (typeof extensions?.getExtension === 'function'
+                ? extensions.getExtension(EXTENSION_ID)?.extensionKind
+                : undefined);
+        if (kind !== undefined) {
+            return kind === workspaceKind;
+        }
+    } catch {
+        // Ignore lookup failures in minimal test harnesses.
+    }
+    return IS_CODE_SERVER_TARGET;
+}
 const WEB_RELATIVE_CSS_PATH = IS_CODE_SERVER_TARGET ? getWebRelativePath(CUSTOM_CSS_FILE_PATH) : undefined;
 const WEB_RELATIVE_JS_PATH = IS_CODE_SERVER_TARGET ? getWebRelativePath(CUSTOM_JS_FILE_PATH) : undefined;
 const CUSTOM_WEBWALLGL_FILE_PATH = path.join(WORKBENCH_DIR, CUSTOM_WEBWALLGL_FILE_NAME);
@@ -364,25 +380,6 @@ function getWebRelativePath(filePath: string): string | undefined {
     }
 }
 
-enum SystemType {
-    WINDOWS = 'Windows_NT',
-    MACOS = 'Darwin',
-    LINUX = 'Linux'
-}
-
-function quoteWinPath(filePath: string): string {
-    return `"${filePath}"`;
-}
-
-/** POSIX shell 单引号转义：sudo 下路径里的 $ / 反引号 / 双引号都不会被解释。 */
-function quotePosixPath(filePath: string): string {
-    return `'${filePath.replace(/'/g, `'\\''`)}'`;
-}
-
-function quoteShellPath(filePath: string): string {
-    return os.type() === SystemType.WINDOWS ? quoteWinPath(filePath) : quotePosixPath(filePath);
-}
-
 export async function removeWallpaperStudioCssFiles(): Promise<void> {
     if (!(await fse.pathExists(WORKBENCH_DIR))) {
         return;
@@ -395,21 +392,10 @@ export async function removeWallpaperStudioCssFiles(): Promise<void> {
         return;
     }
     const cssFiles = names.filter(name => name.startsWith('css-wallpaper-studio') && name.endsWith('.css'));
-    const systemType = os.type();
     for (const name of cssFiles) {
         const filePath = path.join(WORKBENCH_DIR, name);
         try {
-            await fse.remove(filePath);
-            continue;
-        } catch {
-            // Elevate only deletion of this generated file; preserve directory ACLs.
-        }
-        try {
-            if (systemType === SystemType.WINDOWS) {
-                await SudoPromptHelper.exec(`del ${quoteWinPath(filePath)}`);
-            } else {
-                await SudoPromptHelper.exec(`rm ${quotePosixPath(filePath)}`);
-            }
+            await removeFileWithElevation(filePath, cmd => SudoPromptHelper.exec(cmd), os, fse);
         } catch (error) {
             console.warn(`[FileDom] Failed to remove ${filePath}:`, error);
         }
@@ -469,7 +455,7 @@ export async function detectPatchState(): Promise<PatchState> {
 
 export class FileDom {
     private readonly filePath: string;
-    private readonly extName = "wallpaperStudio";
+    private readonly extName = EXT_NAME;
     private imagePath: string;
     private mediaSourcePath: string;
     private readonly sourceImagePath: string;
@@ -610,9 +596,6 @@ export class FileDom {
 
         this.isVideo = this.checkIsVideo(this.imagePath);
         this.isWallpaperPkg = isWallpaperPkgPath(this.imagePath);
-        if (isWallpaperMpkgPath(this.imagePath)) {
-            throw new Error('Wallpaper Engine .mpkg（PKGM）暂不支持，请改用 .pkg 场景包。');
-        }
         if (this.isWallpaperPkg) {
             await validateWallpaperPkgFile(this.imagePath);
             this.wallpaperPkgSourcePath = this.imagePath;
@@ -717,7 +700,7 @@ export class FileDom {
 
     // 应用补丁
     private async applyPatch(): Promise<boolean> {
-        const lockPath = path.join(os.tmpdir(), 'vscode-background.lock');
+        const lockPath = workbenchLockPath();
         let release: (() => Promise<void>) | undefined;
 
         try {
@@ -765,11 +748,12 @@ export class FileDom {
                 return false;
             }
 
-            const patchHash = crypto.createHash('md5').update(content).digest('hex').slice(0, 8);
+            const fullPatchHash = crypto.createHash('md5').update(content).digest('hex');
+            const patchHash = fullPatchHash.slice(0, 8);
 
             // Patch main workbench bundle. captureBak: true means if no backup exists
             // yet we save the pre-patch content for safety.
-            const mainResult = await this.patchOneJsFile(this.filePath, BAK_FILE_PATH, content, true);
+            const mainResult = await this.patchOneJsFile(this.filePath, BAK_FILE_PATH, content, true, fullPatchHash);
             if (mainResult === 'failed') {
                 if (this.silent) {
                     throw new BackgroundPatchError('Failed to patch workbench file');
@@ -782,7 +766,7 @@ export class FileDom {
             let anyAdditionalChanged = false;
             for (const { jsPath, bakPath } of ADDITIONAL_BUNDLE_PATHS) {
                 if (!(await fse.pathExists(jsPath))) { continue; }
-                const r = await this.patchOneJsFile(jsPath, bakPath, content, false);
+                const r = await this.patchOneJsFile(jsPath, bakPath, content, false, fullPatchHash);
                 if (r === 'patched') { anyAdditionalChanged = true; }
                 if (r === 'failed') {
                     // Don't abort the whole install — the main window is already
@@ -919,14 +903,14 @@ export class FileDom {
         jsPath: string,
         bakPath: string,
         content: string,
-        captureBak: boolean
+        captureBak: boolean,
+        contentHash = crypto.createHash('md5').update(content.trim()).digest('hex')
     ): Promise<'unchanged' | 'patched' | 'failed'> {
-        const result = await this.patchOneJsFileInner(jsPath, bakPath, content, captureBak);
-        const hash = crypto.createHash('md5').update(content.trim()).digest('hex');
+        const result = await this.patchOneJsFileInner(jsPath, bakPath, content, captureBak, contentHash);
         if (result === 'failed') {
             verifiedBundles.delete(jsPath);
         } else {
-            await markBundleVerified(jsPath, hash);
+            await markBundleVerified(jsPath, contentHash);
         }
         return result;
     }
@@ -935,11 +919,12 @@ export class FileDom {
         jsPath: string,
         bakPath: string,
         content: string,
-        captureBak: boolean
+        captureBak: boolean,
+        contentHash: string
     ): Promise<'unchanged' | 'patched' | 'failed'> {
         try {
             const cached = verifiedBundles.get(jsPath);
-            if (cached && cached.hash === crypto.createHash('md5').update(content.trim()).digest('hex')) {
+            if (cached && cached.hash === contentHash) {
                 const sig = await statSignature(jsPath);
                 if (sig && sig.mtimeMs === cached.mtimeMs && sig.size === cached.size) {
                     return 'unchanged';
@@ -1038,15 +1023,7 @@ export class FileDom {
                 CUSTOM_SCENE_JS_FILE_PATH
             ]) {
                 if (!(await fse.pathExists(generatedPath))) { continue; }
-                try {
-                    await fse.remove(generatedPath);
-                } catch {
-                    if (this.systemType === SystemType.WINDOWS) {
-                        await SudoPromptHelper.exec(`del "${generatedPath}"`);
-                    } else {
-                        await SudoPromptHelper.exec(`rm "${generatedPath}"`);
-                    }
-                }
+                await removeFileWithElevation(generatedPath, cmd => SudoPromptHelper.exec(cmd), os, fse);
             }
 
             await this.clearCodeServerHtmlContent();
@@ -1068,7 +1045,7 @@ export class FileDom {
     public async clearBackground(): Promise<boolean> {
         let release: (() => Promise<void>) | undefined;
         try {
-            const lockPath = path.join(os.tmpdir(), 'vscode-background.lock');
+            const lockPath = workbenchLockPath();
             await fse.ensureFile(lockPath);
             release = await acquireFileLock(lockPath, this.signal);
             this.checkCurrent();
@@ -1262,7 +1239,7 @@ export class FileDom {
 
     public async rollbackIfCurrent(): Promise<boolean> {
         if (!this.writtenCss || (this.shouldApply && !this.shouldApply())) { return false; }
-        const release = await acquireFileLock(path.join(os.tmpdir(), 'vscode-background.lock'));
+        const release = await acquireFileLock(workbenchLockPath());
         try {
             if ((this.shouldApply && !this.shouldApply()) ||
                 await fse.readFile(this.windowCssFilePath, 'utf8') !== this.writtenCss) { return false; }
@@ -1352,98 +1329,14 @@ export class FileDom {
             const dynamicFileName = '${jsFileName}';
             const workbenchJsName = '${workbenchJsName}';
             const GLOBAL_KEY = '__wallpaperStudioDynamicLoader';
-
-            function withCacheBust(url) {
-                const sep = url.indexOf('?') === -1 ? '?' : '&';
-                return url + sep + 't=' + Date.now();
-            }
-
-            function deriveFromScript() {
-                if (typeof document === 'undefined') {
-                    return undefined;
-                }
-
-                const buildFromSrc = (src) => {
-                    try {
-                        return new URL(dynamicFileName, src).toString();
-                    } catch (error) {
-                        console.error('[WallpaperStudio] Dynamic script URL resolve error:', error);
-                        return undefined;
-                    }
-                };
-
-                const current = document.currentScript;
-                if (current && current.src) {
-                    const candidate = buildFromSrc(current.src);
-                    if (candidate) {
-                        return candidate;
-                    }
-                }
-
-                const scripts = document.getElementsByTagName ? document.getElementsByTagName('script') : [];
-                for (let i = scripts.length - 1; i >= 0; i--) {
-                    const tag = scripts[i];
-                    if (tag && tag.src && tag.src.indexOf(workbenchJsName) !== -1) {
-                        const candidate = buildFromSrc(tag.src);
-                        if (candidate) {
-                            return candidate;
-                        }
-                    }
-                }
-
-                return undefined;
-            }
-
-            function resolveDynamicUrl() {
-                const scriptResolved = deriveFromScript();
-                if (scriptResolved) {
-                    return scriptResolved;
-                }
-
-                if (relativeDynamicPath) {
-                    const bases = [];
-                    const monacoEnv = typeof globalThis !== 'undefined' ? globalThis.MonacoEnvironment || {} : {};
-                    if (monacoEnv.baseUrl) {
-                        bases.push(monacoEnv.baseUrl);
-                    }
-                    if (monacoEnv.appOrigin) {
-                        bases.push(monacoEnv.appOrigin);
-                    }
-                    if (typeof document !== 'undefined' && document.baseURI) {
-                        bases.push(document.baseURI);
-                    }
-                    if (typeof window !== 'undefined' && window.location) {
-                        const { origin, href } = window.location;
-                        if (origin) {
-                            bases.push(origin + '/');
-                        }
-                        if (href) {
-                            const slashIndex = href.lastIndexOf('/');
-                            if (slashIndex !== -1) {
-                                bases.push(href.substring(0, slashIndex + 1));
-                            }
-                        }
-                    }
-
-                    for (const base of bases) {
-                        try {
-                            return new URL(relativeDynamicPath, base).toString();
-                        } catch (error) {
-                            console.error('[WallpaperStudio] Dynamic base URL failed:', error);
-                        }
-                    }
-
-                    if (!relativeDynamicPath.startsWith('http')) {
-                        try {
-                            return new URL(relativeDynamicPath, '/').toString();
-                        } catch (error) {
-                            console.error('[WallpaperStudio] Dynamic relative URL failed:', error);
-                        }
-                    }
-                }
-
-                return dynamicDesktopUrl;
-            }
+            ${createAssetUrlResolverJs({
+                fileNameVar: 'dynamicFileName',
+                workbenchJsNameVar: 'workbenchJsName',
+                relativePathVar: 'relativeDynamicPath',
+                desktopUrlVar: 'dynamicDesktopUrl',
+                resolverName: 'resolveDynamicUrl',
+                logLabel: 'Dynamic'
+            })}
 
             function disposePreviousDynamicJs() {
                 try {
@@ -1541,14 +1434,12 @@ export class FileDom {
                 blendMode: resolveBlendModeValue(this.blendModel),
                 targetFps: this.workConfig.get<number>('targetFps', 60),
                 maxFps: this.workConfig.get<number>('maxFps', 0)
-            }), cacheKey: !IS_CODE_SERVER_TARGET && !env.remoteName ? this.sceneCacheKey : undefined };
-            const jsonConfig = JSON.stringify(config)
-                .replace(/`/g, '\\`')
-                .replace(/\$\{/g, '\\${');
+            }), cacheKey: !IS_CODE_SERVER_TARGET && !isRemoteWorkspaceHost() ? this.sceneCacheKey : undefined };
+            const jsonConfig = escapeJsonForTemplate(config);
             return `
-            /*wallpaper-studio-scene-start*/
+            ${SCENE_CONFIG_START}
             ${jsonConfig}
-            /*wallpaper-studio-scene-end*/
+            ${SCENE_CONFIG_END}
             ${resolveThemeBlendRules(this.blendModel)}
             ${getCorruptionWarningCss()}
             `;
@@ -1566,15 +1457,12 @@ export class FileDom {
                 // A6: 视频元素同样支持淡入淡出（loader 的 applyVideo 读取该字段）
                 transition: this.transitionEnabled
             };
-            // Escape backticks and ${} for template literal safety, but keep backslashes as is (JSON stringified)
-            const jsonConfig = JSON.stringify(config)
-                .replace(/`/g, '\\`')
-                .replace(/\$\{/g, '\\${');
+            const jsonConfig = escapeJsonForTemplate(config);
 
             return `
-            /*wallpaper-studio-video-start*/
+            ${VIDEO_CONFIG_START}
             ${jsonConfig}
-            /*wallpaper-studio-video-end*/
+            ${VIDEO_CONFIG_END}
             ${resolveThemeBlendRules(this.blendModel)}
             ${getCorruptionWarningCss()}
             `;
@@ -1696,9 +1584,7 @@ export class FileDom {
     // 图片转为Base64
     private async imageToBase64(): Promise<boolean> {
         try {
-            const extname = path.extname(this.imagePath).substr(1);
-            const imageBuffer = await fs.promises.readFile(path.resolve(this.imagePath), { signal: this.signal });
-            this.imagePath = `data:image/${extname};base64,${imageBuffer.toString('base64')}`;
+            this.imagePath = await imageFileToDataUri(this.imagePath, this.signal);
             return true;
         } catch {
             return false;
@@ -1708,9 +1594,7 @@ export class FileDom {
     private async prepareCodeServerAsset(sourcePath: string): Promise<string | undefined> {
         try {
             if (!this.isVideo) {
-                const ext = path.extname(sourcePath).slice(1).toLowerCase();
-                const mime = ext === 'svg' ? 'svg+xml' : ext === 'jpg' ? 'jpeg' : ext;
-                return `data:image/${mime};base64,${(await fs.promises.readFile(sourcePath, { signal: this.signal })).toString('base64')}`;
+                return await imageFileToDataUri(sourcePath, this.signal);
             }
             const stat = await fs.promises.stat(sourcePath);
             const key = ['media', path.resolve(sourcePath), stat.size, stat.mtimeMs, stat.ctimeMs].join(':');
@@ -1725,7 +1609,7 @@ export class FileDom {
         }
     }
     private async externalAssetUrl(url: string): Promise<string> {
-        if (!IS_CODE_SERVER_TARGET && !env.remoteName) { return url; }
+        if (!IS_CODE_SERVER_TARGET && !isRemoteWorkspaceHost()) { return url; }
         const external = await env.asExternalUri(Uri.parse(url.replace(/^ws:/, 'http:')));
         return external.with({ scheme: external.scheme === 'https' ? 'wss' : 'ws' }).toString();
     }

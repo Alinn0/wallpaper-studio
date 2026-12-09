@@ -91,11 +91,17 @@ async function main() {
         vue: { computed: fn => ({ get value() { return fn(); } }), reactive: v => v, ref: v => ({ value: v }),
             watch() {}, onMounted() {}, onUpdated() {}, onUnmounted() {}, nextTick: fn => Promise.resolve().then(fn) },
         '@element-plus/icons-vue': {},
-        '../composables/useI18n': { useI18n: () => ({ t: key => key === 'wallpaperPlaylistLoading' ? '已加载 {loaded}/{total}' : key }) },
+        '../composables/useI18n': { useI18n: () => ({ t: (key, params) => {
+            const text = key === 'wallpaperPlaylistLoading' ? '已加载 {loaded}/{total}' : key;
+            return params ? text.replace(/\{(\w+)\}/g, (m, k) => (k in params ? String(params[k]) : m)) : text;
+        } }) },
         '../composables/useBridge': { useBridge: () => ({}) },
         '../composables/useScenePreview': { useScenePreview: () => ({}) },
         '../composables/useStore': { config: {}, state: galleryState },
         '../constants': { ActionType: {} }, '../utils/media': { isVideoPath: key => key.includes('.mp4'), isWallpaperPkgPath: () => false },
+        '../utils/thumbnail': load('webview/src/utils/thumbnail.ts', {}, ts.transpileModule(fs.readFileSync('webview/src/utils/thumbnail.ts', 'utf8'), {
+            compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
+        }).outputText, { document: { createElement: () => ({ getContext: () => ({ drawImage() {} }), toDataURL: () => 'data:image/jpeg;base64,dmlkZW8=' }) } }),
         '../composables/useThumbnailCache': { thumbnailView: () => ({}), setThumbnail: (...args) => videoWrites.push(args) },
         '../composables/useProjectCover': { getProjectCover: () => '', projectCoverKey: source => 'project-cover:' + source },
         '../../../src/mediaTypes': {}

@@ -101,13 +101,13 @@
     }
   },
   "bugs": {
-    "url": "https://github.com/Alinn/wallpaper-studio/issues"
+    "url": "https://github.com/Alinn0/wallpaper-studio/issues"
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/Alinn/wallpaper-studio.git"
+    "url": "https://github.com/Alinn0/wallpaper-studio.git"
   },
-  "homepage": "https://github.com/Alinn/wallpaper-studio#readme",
+  "homepage": "https://github.com/Alinn0/wallpaper-studio#readme",
   "scripts": {
     "vscode:prepublish": "npm run clean && npm run build",
     "clean": "node scripts/clean.js",
@@ -140,7 +140,7 @@
     "@vscode/sudo-prompt": "^9.3.2",
     "fs-extra": "^11.2.0",
     "proper-lockfile": "^4.1.2",
-    "webwallgl": "^3.0.2",
+    "webwallgl": "^3.2.0",
     "ws": "^8.22.1"
   }
 }

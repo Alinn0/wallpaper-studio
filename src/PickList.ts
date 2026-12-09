@@ -28,6 +28,7 @@ import { beginBackgroundSelection, cancelBackgroundSelection, getPendingBackgrou
 import { recordWallpaperChange, withRotationLease } from './workspaceCoordination';
 import { getLibraryError } from './libraryHealth';
 import { claimDisplayRequest, DisplayRequest, pendingDisplayRequest } from './displayRequests';
+import { EXTENSION_ID, RELOAD_TRIGGER_PREFIX } from './patchCleanup';
 
 
 export { ActionType };
@@ -59,15 +60,30 @@ export class PickList {
     public static itemList: PickList | undefined;
     private static intervalHandle: NodeJS.Timeout | undefined;
     private static autoRefreshOutput: OutputChannel | undefined;
-    private static isAutoRunning: boolean = false;
-    private static _reloadTriggerSeq: number = 0;
-    private static _updateSeq: number = 0;
-    private static activeUpdates = 0;
-    private static activeSelections = 0;
-    private static autoGeneration = 0;
-    private static deferredAppearance = false;
+    /** Cohesive background apply/rotation coordination state (replaces scattered static flags). */
+    private static readonly coordination = {
+        isAutoRunning: false,
+        reloadTriggerSeq: 0,
+        updateSeq: 0,
+        activeUpdates: 0,
+        activeSelections: 0,
+        autoGeneration: 0,
+        deferredAppearance: false
+    };
+    public static get activeUpdates(): number { return PickList.coordination.activeUpdates; }
+    public static get activeSelections(): number { return PickList.coordination.activeSelections; }
     private static rotationScope(): string {
         return getAppConfig().get('perWindowBackground', true) ? (getWorkspaceKey() || 'no-workspace') : 'shared';
+    }
+    private static isBackgroundBusy(includeUpdates = true): boolean {
+        return PickList.coordination.activeSelections > 0
+            || (includeUpdates && PickList.coordination.activeUpdates > 0)
+            || Boolean(pendingDisplayRequest(PickList.rotationScope()));
+    }
+    private static flushDeferredAppearance(): void {
+        if (!PickList.coordination.deferredAppearance || PickList.isBackgroundBusy()) { return; }
+        PickList.coordination.deferredAppearance = false;
+        PickList.needAutoUpdate(getAppConfig());
     }
 
     private readonly quickPick: QuickPick<ImgItem> | any;
@@ -90,12 +106,11 @@ export class PickList {
     // --- Static Entry Points ---
 
     public static needAutoUpdate(config: WorkspaceConfiguration) {
-        if (PickList.activeSelections > 0 || PickList.activeUpdates > 0) { PickList.deferredAppearance = true; return; }
-        if (pendingDisplayRequest(PickList.rotationScope())) { PickList.deferredAppearance = true; return; }
+        if (PickList.isBackgroundBusy()) { PickList.coordination.deferredAppearance = true; return; }
         if (!resolveCurrentImagePath(config.imagePath || '')) { return; }
 
-        PickList.itemList = new PickList(config);
-        PickList.itemList.updateDom(false).then(({ requiresReload }) => {
+        const item = new PickList(config);
+        item.updateDom(false).then(({ requiresReload }) => {
             if (requiresReload) {
                 // Avoid auto-reloading: the Studio "Reload to apply" button in
                 // here. We just
@@ -127,15 +142,11 @@ export class PickList {
         item.automaticSelection = options.automatic === true;
         item.isCurrentRequest = options.isCurrent || (() => true);
         if (!item.isCurrentRequest()) { return false; }
-        try {
-            return Boolean(await item.updateBackgound(
-                imagePath,
-                options.persist ?? true,
-                { skipLargeImagePrompt: true }
-            ));
-        } finally {
-            PickList.itemList = undefined;
-        }
+        return Boolean(await item.updateBackgound(
+            imagePath,
+            options.persist ?? true,
+            { skipLargeImagePrompt: true }
+        ));
     }
 
     /**
@@ -159,10 +170,10 @@ export class PickList {
         if (pinned) { return PickList.applyBackgroundPath(imagePath, { pin: true }); }
         const currentPin = getPinnedImagePath();
         if (!currentPin || normalizeComparablePath(currentPin) !== normalizeComparablePath(imagePath)) { return false; }
-        const sequence = ++PickList._updateSeq;
+        const sequence = ++PickList.coordination.updateSeq;
         const workspaceKey = getWorkspaceKey();
-        await clearPinnedImagePath(currentPin, () => sequence === PickList._updateSeq && workspaceKey === getWorkspaceKey());
-        if (sequence !== PickList._updateSeq || workspaceKey !== getWorkspaceKey()) { return false; }
+        await clearPinnedImagePath(currentPin, () => sequence === PickList.coordination.updateSeq && workspaceKey === getWorkspaceKey());
+        if (sequence !== PickList.coordination.updateSeq || workspaceKey !== getWorkspaceKey()) { return false; }
         PickList.startAutoRandomTask();
         return true;
     }
@@ -224,14 +235,14 @@ export class PickList {
      * 一定能看到一次文本变化（文本相同的话 VSCode 可能不触发 mutation）。
      */
     private static fireReloadTrigger(kind: 'css' | 'js', token: string): void {
-        PickList._reloadTriggerSeq += 1;
-        const triggerText = `wallpaper-studio-reload-trigger:${kind}:${PickList._reloadTriggerSeq}:${token}`;
+        PickList.coordination.reloadTriggerSeq += 1;
+        const triggerText = `${RELOAD_TRIGGER_PREFIX}:${kind}:${PickList.coordination.reloadTriggerSeq}:${token}`;
         const triggerMsg = window.setStatusBarMessage(triggerText);
         setTimeout(() => triggerMsg.dispose(), 1000);
     }
 
     public static async refreshWorkspaceDisplay(): Promise<void> {
-        if (PickList.activeSelections) { return; }
+        if (PickList.coordination.activeSelections) { return; }
         PickList.fireReloadTrigger('css', getActiveWindowCssFile().token);
     }
 
@@ -243,20 +254,19 @@ export class PickList {
      * 返回 false 表示当前背景不是场景包，调用方无需继续处理。
      */
     public static async applySceneProperties(properties: Record<string, unknown>): Promise<boolean> {
-        if (PickList.activeSelections || PickList.activeUpdates) { PickList.deferredAppearance = true; return true; }
-        if (pendingDisplayRequest(PickList.rotationScope())) { PickList.deferredAppearance = true; return true; }
+        if (PickList.isBackgroundBusy()) { PickList.coordination.deferredAppearance = true; return true; }
         const source = resolveCurrentImagePath();
-        const sequence = PickList._updateSeq;
+        const sequence = PickList.coordination.updateSeq;
         const workspace = getWorkspaceKey();
         const patched = await patchScenePropertiesInCss(properties, source, () =>
-            !PickList.activeSelections && !pendingDisplayRequest(PickList.rotationScope()) && sequence === PickList._updateSeq && workspace === getWorkspaceKey());
+            !PickList.isBackgroundBusy(false) && sequence === PickList.coordination.updateSeq && workspace === getWorkspaceKey());
         if (!patched) { return false; }
         PickList.fireReloadTrigger('css', getActiveWindowCssFile().token);
         return true;
     }
 
     public static async applyCurrentBackground(forceReload: boolean = false): Promise<boolean> {
-        if (PickList.activeSelections > 0) { PickList.deferredAppearance = true; return false; }
+        if (PickList.coordination.activeSelections > 0) { PickList.coordination.deferredAppearance = true; return false; }
         if (pendingDisplayRequest(PickList.rotationScope())) { return false; }
         const config = getAppConfig();
         const resolved = resolveCurrentImagePath(config.get<string>('imagePath') || '');
@@ -269,13 +279,11 @@ export class PickList {
             window.showWarningMessage(
                 `壁纸文件已丢失，已清除背景：${resolved}`
             );
-            PickList.itemList = new PickList(config);
+            const item = new PickList(config);
             try {
-                await PickList.itemList.updateDom(true);
+                await item.updateDom(true);
             } catch (error) {
                 console.error('[WallpaperStudio] Failed to clear missing background:', error);
-            } finally {
-                PickList.itemList = undefined;
             }
             return false;
         }
@@ -286,11 +294,10 @@ export class PickList {
         if (forceReload && resolved && typeof hasCachedBackgroundCss === 'function' && await hasCachedBackgroundCss(resolved)) {
             PickList.fireReloadTrigger('css', getActiveWindowCssFile().token);
         }
-        PickList.itemList = new PickList(config);
+        const item = new PickList(config);
         const result = resolved
-            ? await PickList.itemList.updateDom(false)
-            : await PickList.itemList.updateDom(true);
-        PickList.itemList = undefined;
+            ? await item.updateDom(false)
+            : await item.updateDom(true);
         if (forceReload && resolved) {
             PickList.fireReloadTrigger('css', getActiveWindowCssFile().token);
         }
@@ -298,16 +305,15 @@ export class PickList {
     }
 
     public static async applyCurrentAppearance(config: WorkspaceConfiguration): Promise<boolean> {
-        if (PickList.activeSelections) { PickList.deferredAppearance = true; return true; }
-        if (pendingDisplayRequest(PickList.rotationScope())) { PickList.deferredAppearance = true; return true; }
-        if (PickList.activeUpdates || typeof patchBackgroundAppearanceInCss !== 'function') { return false; }
+        if (PickList.isBackgroundBusy(false)) { PickList.coordination.deferredAppearance = true; return true; }
+        if (PickList.coordination.activeUpdates || typeof patchBackgroundAppearanceInCss !== 'function') { return false; }
         const imagePath = resolveCurrentImagePath(config.imagePath || '');
         if (!imagePath) { return false; }
-        const sequence = PickList._updateSeq;
+        const sequence = PickList.coordination.updateSeq;
         const workspaceKey = getWorkspaceKey();
         const applied = await patchBackgroundAppearanceInCss(imagePath,
             resolveCurrentOpacity(config.opacity), resolveCurrentBlur(config.blur),
-            () => !PickList.activeSelections && !pendingDisplayRequest(PickList.rotationScope()) && sequence === PickList._updateSeq && workspaceKey === getWorkspaceKey());
+            () => !PickList.isBackgroundBusy(false) && sequence === PickList.coordination.updateSeq && workspaceKey === getWorkspaceKey());
         if (applied) { PickList.fireReloadTrigger('css', getActiveWindowCssFile().token); }
         return applied;
     }
@@ -321,17 +327,11 @@ export class PickList {
         }
 
         const item = new PickList(config);
-        try {
-            return (await item.updateDom(true)).requiresReload;
-        } finally {
-            PickList.itemList = undefined;
-        }
+        return (await item.updateDom(true)).requiresReload;
     }
 
     public static resumeDeferredAppearance(): void {
-        if (!PickList.deferredAppearance || PickList.activeSelections || PickList.activeUpdates || pendingDisplayRequest(PickList.rotationScope())) { return; }
-        PickList.deferredAppearance = false;
-        PickList.needAutoUpdate(getAppConfig());
+        PickList.flushDeferredAppearance();
     }
 
     public static startAutoRandomTask() {
@@ -343,12 +343,12 @@ export class PickList {
         if (getLibraryError()) { return; }
 
         if (autoStatus && Number.isFinite(interval) && interval > 0 && !getPinnedImagePath()) {
-            const generation = PickList.autoGeneration;
-            const isCurrent = () => generation === PickList.autoGeneration && !getPinnedImagePath();
+            const generation = PickList.coordination.autoGeneration;
+            const isCurrent = () => generation === PickList.coordination.autoGeneration && !getPinnedImagePath();
             PickList.logAutoRefresh(`Timer started. Interval: ${interval}s.`);
             PickList.intervalHandle = setInterval(async () => {
                 if (!isCurrent()) { return; }
-                if (PickList.isAutoRunning || PickList.activeUpdates > 0 || PickList.activeSelections > 0) {
+                if (PickList.coordination.isAutoRunning || PickList.coordination.activeUpdates > 0 || PickList.coordination.activeSelections > 0) {
                     PickList.logAutoRefresh('Timer tick skipped: previous refresh is still running.');
                     return;
                 }
@@ -365,7 +365,7 @@ export class PickList {
                 );
                 if (candidates.length) {
                     PickList.logAutoRefresh(`Timer tick: refreshing in ${mode} mode (${candidates.length} candidates).`);
-                    PickList.isAutoRunning = true;
+                    PickList.coordination.isAutoRunning = true;
                     try {
                         let applied = false;
                         const tried = new Set<string>();
@@ -383,7 +383,7 @@ export class PickList {
                         PickList.logAutoRefresh('Refresh cycle failed; see extension host console for details.');
                         console.error(err);
                     } finally {
-                        PickList.isAutoRunning = false;
+                        PickList.coordination.isAutoRunning = false;
                     }
                     return;
                 }
@@ -402,7 +402,7 @@ export class PickList {
     }
 
     public static stopAutoRandomTask() {
-        PickList.autoGeneration++;
+        PickList.coordination.autoGeneration++;
         if (PickList.intervalHandle) {
             clearInterval(PickList.intervalHandle);
             PickList.intervalHandle = undefined;
@@ -413,7 +413,7 @@ export class PickList {
         if (path === undefined) {
             return window.showWarningMessage('无效菜单');
         }
-        const extensionUri = getContext().extensionUri ?? extensions.getExtension("Alin0907.wallpaper-studio")?.extensionUri;
+        const extensionUri = getContext().extensionUri ?? extensions.getExtension(EXTENSION_ID)?.extensionUri;
         if (!extensionUri) {
             return window.showWarningMessage('未找到扩展资源路径 / Extension resource path not found');
         }
@@ -755,7 +755,7 @@ export class PickList {
         persist: boolean = true,
         options: UpdateBackgroundOptions = {}
     ) {
-        PickList.activeSelections++;
+        PickList.coordination.activeSelections++;
         let selection: ReturnType<typeof beginBackgroundSelection> | undefined;
         const originalGuard = this.isCurrentRequest;
         try {
@@ -794,11 +794,8 @@ export class PickList {
                 this.displayRequest = undefined;
                 selection?.finish();
                 this.isCurrentRequest = originalGuard;
-                PickList.activeSelections--;
-                if (!PickList.activeSelections && PickList.deferredAppearance) {
-                    PickList.deferredAppearance = false;
-                    PickList.needAutoUpdate(getAppConfig());
-                }
+                PickList.coordination.activeSelections--;
+                PickList.flushDeferredAppearance();
             }
         }
     }
@@ -859,19 +856,19 @@ export class PickList {
                     throw error;
                 }
             }
-            const sequence = PickList._updateSeq;
+            const sequence = PickList.coordination.updateSeq;
             try { await setCurrentImagePath(nextPath, {
                 persist,
                 pin: this.pinOnApply ? true : undefined,
                 workspaceKey,
-                shouldPersist: () => sequence === PickList._updateSeq && workspaceKey === getWorkspaceKey() && this.isCurrentRequest()
+                shouldPersist: () => sequence === PickList.coordination.updateSeq && workspaceKey === getWorkspaceKey() && this.isCurrentRequest()
             }); } catch (error) {
                 if (this.preparedDom && await this.preparedDom.rollbackIfCurrent()) {
                     PickList.fireReloadTrigger('css', this.preparedDom.windowCssToken);
                 }
                 throw error;
             }
-            return sequence === PickList._updateSeq && workspaceKey === getWorkspaceKey() && this.isCurrentRequest();
+            return sequence === PickList.coordination.updateSeq && workspaceKey === getWorkspaceKey() && this.isCurrentRequest();
         }
         if (persist) {
             if (name === 'opacity' || name === 'blur') {
@@ -907,18 +904,18 @@ export class PickList {
         // 显式 multiply/lighten 直接写死。这里只把用户选择的模式传给 FileDom 生成 CSS。
         const colorThemeKind = this.config.get<string>('blendModel') ?? 'auto';
 
-        const seq = ++PickList._updateSeq;
+        const seq = ++PickList.coordination.updateSeq;
         const workspaceKey = getWorkspaceKey();
         const isCurrentUpdate = () => {
             const pending = pendingDisplayRequest(PickList.rotationScope());
-            return seq === PickList._updateSeq && workspaceKey === getWorkspaceKey() && this.isCurrentRequest()
+            return seq === PickList.coordination.updateSeq && workspaceKey === getWorkspaceKey() && this.isCurrentRequest()
                 && (!pending || pending.id === this.displayRequest?.id);
         };
         const dom = new FileDom(this.config, this.imgPath, this.opacity, this.sizeModel, this.blur, colorThemeKind, isCurrentUpdate, this.silentApply, this.selectionSignal);
         this.preparedDom = dom;
         let result = false;
         let reloadTriggered = false;
-        PickList.activeUpdates++;
+        PickList.coordination.activeUpdates++;
         try {
             if (uninstall) {
                 // Clear the active CSS before touching runtime.json. Workspace
@@ -1017,12 +1014,9 @@ export class PickList {
             }
             await window.showErrorMessage(`更新失败: ${error.message}`);
         } finally {
-            PickList.activeUpdates--;
+            PickList.coordination.activeUpdates--;
             dom.cancelRenderConfirmation?.();
-            if (!PickList.activeUpdates && !PickList.activeSelections && PickList.deferredAppearance) {
-                PickList.deferredAppearance = false;
-                PickList.needAutoUpdate(getAppConfig());
-            }
+            PickList.flushDeferredAppearance();
         }
         if (dom.requiresReload) { dom.cancelRenderConfirmation?.(); }
         return { applied: false, requiresReload: result && dom.requiresReload };

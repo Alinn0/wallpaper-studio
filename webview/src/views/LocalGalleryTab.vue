@@ -58,7 +58,7 @@
             </div>
             <div ref="listElement" class="wallpaper-list" @scroll="onListScroll">
                 <div :style="{ height: Math.max(0, displayWallpapers.length * ROW_HEIGHT - 6) + 'px', position: 'relative', flexShrink: 0 }">
-                <div v-for="(wallpaper, index) in visibleWallpapers" :key="wallpaper.path" class="wallpaper-row" :style="{ position: 'absolute', top: (windowStart + index) * ROW_HEIGHT + 'px', left: 0, right: 0 }" :class="{ 'is-current': wallpaper.path === config.imagePath }" :data-pkg="sceneKey(wallpaper)" :data-cover="projectCoverSource(wallpaper)" :ref="registerThumb" @click="onSelectWallpaper(wallpaper)" @mouseenter="onPkgHover(sceneKey(wallpaper))" @contextmenu.prevent="onRowContextMenu($event, wallpaper.path)">
+                <div v-for="(wallpaper, index) in visibleWallpapers" :key="wallpaper.path" class="wallpaper-row" :style="{ position: 'absolute', top: (windowStart + index) * ROW_HEIGHT + 'px', left: 0, right: 0 }" :class="{ 'is-current': isCurrentWallpaper(wallpaper.path) }" :data-pkg="sceneKey(wallpaper)" :data-cover="projectCoverSource(wallpaper)" :ref="registerThumb" @click="onSelectWallpaper(wallpaper)" @mouseenter="onPkgHover(sceneKey(wallpaper))" @contextmenu.prevent="onRowContextMenu($event, wallpaper.path)">
                     <template v-if="projectCoverSource(wallpaper)">
                         <img v-if="getProjectCover(projectCoverSource(wallpaper))" :src="getProjectCover(projectCoverSource(wallpaper))" :alt="wallpaper.title" class="wallpaper-preview" />
                         <div v-else class="wallpaper-preview wallpaper-preview-empty"><el-icon><Picture /></el-icon></div>
@@ -130,6 +130,7 @@ import { useScenePreview } from '../composables/useScenePreview';
 import { config, state } from '../composables/useStore';
 import { ActionType } from '../constants';
 import { isVideoPath, isWallpaperPkgPath } from '../utils/media';
+import { renderThumbnailDataUrl } from '../utils/thumbnail';
 import { getThumbnail, setThumbnail, thumbnailView, ensureThumbnails, isThumbnailReady } from '../composables/useThumbnailCache';
 import { getProjectCover, requestProjectCover } from '../composables/useProjectCover';
 import { mediaPathKey } from '../../../src/mediaTypes';
@@ -181,10 +182,12 @@ const displayLoadingDescription = computed(() => {
     if (!showPlaylistProgress.value) { return ''; }
     // 总数还没盘出来时显示 0/?，避免出现「0/0」这种像加载完了的文案。
     const total = isLoadingPlaylist.value && state.wallpaperTotal === 0 ? '?' : String(state.wallpaperTotal);
-    return t('wallpaperPlaylistLoading')
-        .replace('{loaded}', String(state.wallpaperLoaded))
-        .replace('{total}', total);
+    return t('wallpaperPlaylistLoading', { loaded: state.wallpaperLoaded, total });
 });
+
+function isCurrentWallpaper(filePath: string): boolean {
+    return !!filePath && !!config.imagePath && mediaPathKey(filePath) === mediaPathKey(config.imagePath);
+}
 
 const displayWallpapers = computed<GalleryItem[]>(() => {
     // 触发加载后清空旧列表：这一块只显示加载进度，加载完再由扩展推送新列表。
@@ -216,7 +219,7 @@ const displayWallpapers = computed<GalleryItem[]>(() => {
         ? source.filter(item => `${item.title}\n${item.description}\n${item.path}`.toLowerCase().includes(query))
         : source.slice();
     // 当前壁纸永远排在第一行。
-    filtered.sort((a, b) => Number(b.path === config.imagePath) - Number(a.path === config.imagePath));
+    filtered.sort((a, b) => Number(isCurrentWallpaper(b.path)) - Number(isCurrentWallpaper(a.path)));
     return filtered;
 });
 
@@ -274,24 +277,9 @@ function loadProjectCover(source: string): void {
 
 
 /**
- * 抓取视频首帧做缩略图。
- *
- * 必须缩放到缩略图的显示尺寸再编码：列表里只显示 72×40 px，而 4K 视频原始帧
- * 是 3840×2160 —— 一张 JPEG 能到 1 MB，几十张就把缓存和传输通道全堵死
- * （持久缓存有容量上限，超出的条目根本推不到面板，表现就是"有缓存还是要重新加载"）。
+ * 图片缩略图：首帧由浏览器直接绘制，同时按缩略尺寸存一份到缓存。
+ * 下次（滚动回来 / 重开面板）直接用缓存的小图，不再解码原图。
  */
-const THUMB_WIDTH = 640;
-const THUMB_HEIGHT = 360;
-
-function fitThumbSize(width: number, height: number): { width: number; height: number } {
-    if (!width || !height) { return { width: THUMB_WIDTH, height: THUMB_HEIGHT }; }
-    const scale = Math.min(THUMB_WIDTH / width, THUMB_HEIGHT / height, 1);
-    return {
-        width: Math.max(1, Math.round(width * scale)),
-        height: Math.max(1, Math.round(height * scale))
-    };
-}
-
 /** 使用包含文件签名的媒体 URI，与首页共享缓存键。 */
 function imageKey(wallpaper: { path: string; mediaSource?: string; preview?: string }): string {
     return wallpaper.mediaSource || wallpaper.preview || wallpaper.path;
@@ -300,25 +288,13 @@ function mediaCacheKey(wallpaper: GalleryItem): string {
     return `${isVideoPath(wallpaper.path) ? 'video' : 'image'}:${imageKey(wallpaper)}`;
 }
 
-/**
- * 图片缩略图：首帧由浏览器直接绘制，同时按缩略尺寸存一份到缓存。
- * 下次（滚动回来 / 重开面板）直接用缓存的小图，不再解码原图。
- */
 function captureImageThumb(event: Event, key: string) {
     if (!key || mediaFrames[key]) { return; }
     const img = event.currentTarget as HTMLImageElement | null;
     if (!img || !img.naturalWidth || !img.naturalHeight) { return; }
-    const size = fitThumbSize(img.naturalWidth, img.naturalHeight);
-    const canvas = document.createElement('canvas');
-    canvas.width = size.width;
-    canvas.height = size.height;
-    const context = canvas.getContext('2d');
-    if (!context) { return; }
     try {
-        context.drawImage(img, 0, 0, canvas.width, canvas.height);
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.75);
-        mediaFrames[key] = dataUrl;
-        setThumbnail(`image:${key}`, dataUrl);
+        const dataUrl = renderThumbnailDataUrl(img, img.naturalWidth, img.naturalHeight, { quality: 0.75 });
+        if (dataUrl) { setThumbnail(`image:${key}`, dataUrl); }
     } catch (error) {
         // 跨域/超大图可能失败，忽略即可（原图仍会正常显示）。
         console.warn('[WallpaperStudio] Failed to capture image preview:', key, error);
@@ -334,16 +310,9 @@ function captureVideoFrame(event: Event, key: string) {
         // DOM 事件的 currentTarget 在异步回调中已被清空，不能靠 play().then 重用事件。
         return;
     }
-    const size = fitThumbSize(video.videoWidth, video.videoHeight);
-    const canvas = document.createElement('canvas');
-    canvas.width = size.width;
-    canvas.height = size.height;
-    const context = canvas.getContext('2d');
-    if (!context) { return; }
     try {
-        context.drawImage(video, 0, 0, canvas.width, canvas.height);
-        mediaFrames[key] = canvas.toDataURL('image/jpeg', 0.75);
-        setThumbnail(`video:${key}`, mediaFrames[key]);
+        const dataUrl = renderThumbnailDataUrl(video, video.videoWidth, video.videoHeight, { quality: 0.75 });
+        if (dataUrl) { setThumbnail(`video:${key}`, dataUrl); }
     } catch (error) {
         console.warn('[WallpaperStudio] Failed to capture video preview:', key, error);
         return;
@@ -373,24 +342,33 @@ function onPick()      { bridge.post({ type: 'runAction', action: ActionType.Sel
 function onAddDir()    { bridge.post({ type: 'runAction', action: ActionType.AddDirectory }); }
 function onSelectWallpaperConfig() { bridge.post({ type: 'selectWallpaperConfig' }); }
 
-/** 重新读取当前 config.json（不重新选文件）。 */
-const reloadingConfig = ref(false);
+/** 重新读取当前 config.json（不重新选文件），与宿主同步生命周期绑定。 */
+const reloadPending = ref(false);
+const reloadingConfig = computed(() => reloadPending.value || state.wallpaperLoading);
 let reloadTimer: ReturnType<typeof setTimeout> | undefined;
+function clearReloadTimer() {
+    if (reloadTimer) { clearTimeout(reloadTimer); reloadTimer = undefined; }
+}
+watch(() => state.wallpaperLoading, (loading, wasLoading) => {
+    if (loading || (wasLoading && !loading)) {
+        reloadPending.value = false;
+        clearReloadTimer();
+    }
+});
 function onSelectSavedWallpaperPlaylist(name: string) {
     bridge.post({ type: 'selectWallpaperPlaylist', name });
 }
 
 function onReloadWallpaperConfig() {
     if (reloadingConfig.value) { return; }
-    reloadingConfig.value = true;
+    reloadPending.value = true;
     for (const source of Object.keys(failedProjectCovers)) { delete failedProjectCovers[source]; }
     bridge.post({ type: 'reloadWallpaperConfig' });
-    // 扩展侧读盘 + 重建列表通常几十毫秒，这里给按钮一个最短展示时间，
-    // 避免闪烁；同时兜底复位，防止消息丢失后按钮永久转圈。
-    if (reloadTimer) { clearTimeout(reloadTimer); }
-    reloadTimer = setTimeout(() => { reloadingConfig.value = false; reloadTimer = undefined; }, 1200);
+    // 兜底复位：配置文件丢失时宿主不会进入 wallpaperLoading=true，防止按钮永久转圈。
+    clearReloadTimer();
+    reloadTimer = setTimeout(() => { reloadPending.value = false; reloadTimer = undefined; }, 3000);
 }
-onUnmounted(() => { if (reloadTimer) { clearTimeout(reloadTimer); } });
+onUnmounted(clearReloadTimer);
 function onRandomWallpaper() { bridge.post({ type: 'randomWallpaper' }); }
 function onSelectWallpaper(wallpaper: { path: string }) {
     bridge.post({ type: 'useWallpaper', path: wallpaper.path });
@@ -593,7 +571,6 @@ onMounted(() => {
     window.addEventListener('pointerdown', onGlobalPointerDown, true);
     window.addEventListener('keydown', onGlobalKeydown, true);
     window.addEventListener('blur', closeContextMenu);
-    listElement.value?.addEventListener('scroll', closeContextMenu, { passive: true });
 });
 
 onUpdated(() => {
@@ -616,7 +593,6 @@ onUnmounted(() => {
     window.removeEventListener('pointerdown', onGlobalPointerDown, true);
     window.removeEventListener('keydown', onGlobalKeydown, true);
     window.removeEventListener('blur', closeContextMenu);
-    listElement.value?.removeEventListener('scroll', closeContextMenu);
 });
 </script>
 

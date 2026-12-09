@@ -1,3 +1,5 @@
+import type { ExtensionMessage, WebviewMessage } from '../../../src/webviewProtocol';
+
 /**
  * Vue composable wrapping the VS Code Webview message bridge.
  *
@@ -7,6 +9,8 @@
  */
 
 export type OutboundMessage = WebviewMessage;
+export type InboundMessage = ExtensionMessage;
+export type InboundMessageOf<K extends ExtensionMessage['type']> = Extract<ExtensionMessage, { type: K }>;
 
 type Listener = (data: any) => void;
 
@@ -37,7 +41,15 @@ if (typeof window !== 'undefined') {
     });
 }
 
-export function useBridge() {
+export interface BridgeApi {
+    post(msg: OutboundMessage): void;
+    getState<T extends Record<string, any>>(): Partial<T>;
+    patchState(patch: Record<string, any>): void;
+    on<K extends ExtensionMessage['type']>(type: K, fn: (data: InboundMessageOf<K>) => void): () => void;
+    on(type: string, fn: Listener): () => void;
+}
+
+export function useBridge(): BridgeApi {
     return {
         post(msg: OutboundMessage) {
             getApi().postMessage(msg);
@@ -60,4 +72,3 @@ export function useBridge() {
         }
     };
 }
-import type { WebviewMessage } from '../../../src/webviewProtocol';

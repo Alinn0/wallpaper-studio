@@ -2,8 +2,9 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { Disposable, EventEmitter, Event } from 'vscode';
-import * as lockfile from 'proper-lockfile';
 import { atomicWriteTextSync } from './atomicWrite';
+import { resolveDataDir } from './cachePaths';
+import { watchJsonFile, withJsonFileLock } from './jsonFileStore';
 
 /**
  * 扩展自己的全局设置存储。
@@ -18,7 +19,7 @@ import { atomicWriteTextSync } from './atomicWrite';
  * 文件位置：`~/.wallpaper-studio/settings.json`（跨 profile、跨 workspace 共享）。
  */
 
-export const SETTINGS_DIR = process.env.WALLPAPER_STUDIO_DATA_DIR || path.join(os.homedir(), '.wallpaper-studio');
+export const SETTINGS_DIR = resolveDataDir();
 const SETTINGS_FILE = path.join(SETTINGS_DIR, 'settings.json');
 
 export interface AppSettings {
@@ -160,7 +161,7 @@ function seedFromUserSettings(target: AppSettings): void {
     }
 }
 
-function load(): AppSettings {
+function load(strict = false, requireExisting = false): AppSettings {
     if (cache) { return cache; }
     const settings: AppSettings = { ...DEFAULT_SETTINGS };
     let existed = false;
@@ -177,7 +178,9 @@ function load(): AppSettings {
         cachedVersion = Number(parsed?.version ?? 1);
         // v1 的迁移写入了错误的值（未反转义、跨 profile 覆盖），必须重新迁移一次。
         needsMigration = cachedVersion < SETTINGS_VERSION;
-    } catch {
+    } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code;
+        if (strict && (requireExisting || code !== 'ENOENT')) { throw error; }
         existed = false;
     }
 
@@ -213,11 +216,11 @@ function load(): AppSettings {
  * 设置文件是跨 profile / 跨窗口共享的，多个 VS Code 窗口可能同时在写；
  * 写入前必须以磁盘内容为准做合并，否则窗口 A 的旧快照会把窗口 B 刚改的值覆盖掉。
  */
-function reloadFromDisk(): AppSettings {
+function reloadFromDisk(strict = false, requireExisting = false): AppSettings {
     const previous = cache;
     cache = null;
     try {
-        return load();
+        return load(strict, requireExisting);
     } finally {
         if (!cache) { cache = previous; }
     }
@@ -246,21 +249,14 @@ export async function resetSettings(): Promise<void> {
 }
 
 async function withSettingsLock<T>(operation: () => T): Promise<T> {
-    fs.mkdirSync(SETTINGS_DIR, { recursive: true });
-    const release = await lockfile.lock(SETTINGS_FILE, {
-        realpath: false,
-        retries: { retries: 12, minTimeout: 25, maxTimeout: 250 },
-        stale: 5000
-    });
-    try { return operation(); } finally { await release(); }
+    return withJsonFileLock(SETTINGS_FILE, operation, { retries: 12, stale: 5000, fsImpl: fs });
 }
 
 /** External edits are parsed completely before replacing the live snapshot. */
 export function reloadExternalSettings(): void {
     try {
-        JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
         const previous = { ...load() };
-        const next = reloadFromDisk();
+        const next = reloadFromDisk(true, true);
         const changed = Object.keys(DEFAULT_SETTINGS).filter(key =>
             (previous as any)[key] !== (next as any)[key]);
         if (changed.length) {
@@ -274,16 +270,14 @@ export function reloadExternalSettings(): void {
 
 /** Polling also survives atomic rename and unavailable native file watchers. */
 export function startSettingsSync(): Disposable {
-    const listener = () => reloadExternalSettings();
     load();
-    fs.watchFile(SETTINGS_FILE, { interval: 750, persistent: false }, listener);
+    const watcher = watchJsonFile(SETTINGS_FILE, reloadExternalSettings, { interval: 750, fsImpl: fs });
     void withSettingsLock(() => {
-        if (fs.existsSync(SETTINGS_FILE)) { JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8')); }
-        const next = { ...reloadFromDisk() };
+        const next = { ...reloadFromDisk(true) };
         if (!persist(next)) { throw new Error('Failed to initialize settings'); }
         cache = next;
     }).catch(error => console.warn('[WallpaperStudio] Settings initialization failed:', error));
-    return { dispose: () => fs.unwatchFile(SETTINGS_FILE, listener) };
+    return watcher;
 }
 
 export function readSettings(): AppSettings {
@@ -295,8 +289,7 @@ export async function saveDisplayFps(value: number, overwrite: boolean): Promise
     if (!Number.isFinite(value) || value < 15) { throw new Error('Invalid display FPS'); }
     return withSettingsLock(() => {
         const previous = { ...load() };
-        if (fs.existsSync(SETTINGS_FILE)) { JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8')); }
-        const settings = reloadFromDisk();
+        const settings = reloadFromDisk(true);
         const next = { ...settings };
         if (overwrite || !settings.maxFps) { next.maxFps = Math.round(value); }
         next.targetFps = Math.min(next.targetFps, next.maxFps);
@@ -376,8 +369,7 @@ export class AppConfig {
         // 多窗口共享同一个文件：先合并磁盘上的最新内容，再写回自己这一项。
         await withSettingsLock(() => {
             const previous = { ...load() };
-            if (fs.existsSync(SETTINGS_FILE)) { JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8')); }
-            const settings = reloadFromDisk();
+            const settings = reloadFromDisk(true);
             const next = { ...settings, [name]: coerced };
             if (next.maxFps > 0) { next.targetFps = Math.min(next.targetFps, next.maxFps); }
             if (JSON.stringify(settings) !== JSON.stringify(next) && !persist(next)) {

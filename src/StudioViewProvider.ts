@@ -1,7 +1,5 @@
-import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
-import { spawn } from 'child_process';
 import {
     WebviewView,
     WebviewViewProvider,
@@ -54,12 +52,22 @@ import {
     normalizeSourceMode,
     setSourceMode,
     getLocalFiles,
-    removeLocalFile,
-    LOCAL_FILES_KEY
+    removeLocalFile
 } from './sourceMode';
+import {
+    FOLDER_REMOVED_KEY,
+    LOCALE_KEY,
+    RESETTABLE_GLOBAL_STATE_KEYS,
+    SOURCE_MODE_KEY,
+    WALLPAPER_CONFIG_KEY,
+    WALLPAPER_PROPERTIES_KEY,
+    WALLPAPER_REMOVED_KEY
+} from './storageKeys';
+import { revealPathInSystemExplorer } from './systemReveal';
+import { buildStudioWebviewHtml } from './studioWebviewHtml';
 import { ThumbnailStore } from './thumbnailStore';
 import { getAppConfig, onDidChangeSettings, resetSettings, saveDisplayFps } from './settingsStore';
-import { isWebviewMessage, WebviewMessage } from './webviewProtocol';
+import { ExtensionMessage, isWebviewMessage, ToastLevel, WebviewMessage } from './webviewProtocol';
 import { createSceneRenderConfig } from './sceneRender';
 import { resolveBlendModeValue } from './backgroundCss';
 import { isPathInsideFolder, normalizeComparablePath } from './pathComparison';
@@ -71,34 +79,18 @@ const WALLPAPER_PROGRESS_INTERVAL_MS = 40;
 
 
 /** globalState keys the webview may write directly via `setGlobalState`. */
-const WEBVIEW_WRITABLE_STATE_KEYS = new Set<string>(['wallpaperStudioLocale']);
+const WEBVIEW_WRITABLE_STATE_KEYS = new Set<string>([LOCALE_KEY]);
 
 /**
  * Vue-powered single-pane configuration webview.
  *
  * Loads the inlined Vite build at `webview-dist/index.html`, injects a CSP
- * + nonce, and brokers messages between the extension host and the SPA.
- *
- * Inbound message shapes:
- *   { type: 'ready' }
- *   { type: 'runAction', action: number, path?: string }
- *   { type: 'setConfig', key: string, value: any }
- *   { type: 'setGlobalState', key: string, value: any }
- *   { type: 'openExternal', url: string }
-  *   { type: 'scenePreviewPage' }
- *
- * Outbound:
- *   { type: 'state', data: { locale, config, state } }
- *   { type: 'navigate', tab: 'home'|'local'|'advanced' }
- *   { type: 'scenePreviewPage', uri: string, regenerated?: boolean, error?: string }
+ * + nonce, and brokers typed `WebviewMessage` / `ExtensionMessage` payloads
+ * (see `src/webviewProtocol.ts`) between the extension host and the SPA.
  */
 export class StudioViewProvider implements WebviewViewProvider {
 
     public static readonly viewType = 'wallpaperStudio.studio';
-
-    /** 构建产物（约 500KB）进程内缓存，避免每次打开面板都读盘。 */
-    private static indexHtmlCache = '';
-    private static indexHtmlPath = '';
 
     private view?: WebviewView;
     private disposables: Disposable[] = [];
@@ -135,6 +127,8 @@ export class StudioViewProvider implements WebviewViewProvider {
     private wallpaperCompletedKey = '';
     private wallpaperSyncGeneration = 0;
     private sourceModeGeneration = 0;
+    /** Last client edit revision acknowledged by the host, echoed back on state snapshots. */
+    private lastAckRevision = 0;
     /** 图库页按需加载；首页首屏不发送大量列表数据。 */
     private galleryRequested = false;
     /** 上次推送给面板的背景路径，用来判断"是否换壁纸了"，从而跳过防抖立刻推送。 */
@@ -158,7 +152,7 @@ export class StudioViewProvider implements WebviewViewProvider {
         );
         // 默认使用 Wallpaper Engine 播放列表；用户切到其他模式后才记住其他值。
         this.sourceMode = this.ctx.globalState.get<'file' | 'folder' | 'wallpaper'>(
-            'wallpaperStudioSourceMode',
+            SOURCE_MODE_KEY,
             'wallpaper'
         );
         // Listen even before the panel opens so shared properties affect live backgrounds.
@@ -189,16 +183,16 @@ export class StudioViewProvider implements WebviewViewProvider {
         if (this.resetting) { return; }
         const gs = this.ctx.globalState;
         const previousMode = this.sourceMode;
-        this.sourceMode = normalizeSourceMode(gs.get('wallpaperStudioSourceMode'));
+        this.sourceMode = normalizeSourceMode(gs.get(SOURCE_MODE_KEY));
         if (this.sourceMode !== previousMode) { this.sourceModeGeneration++; }
-        this.wallpaperConfigPath = gs.get('wallpaperStudioWallpaperConfig', DEFAULT_WALLPAPER_CONFIG);
-        const propertiesOnly = keys.every(key => key === 'wallpaperStudioWallpaperProperties');
+        this.wallpaperConfigPath = gs.get(WALLPAPER_CONFIG_KEY, DEFAULT_WALLPAPER_CONFIG);
+        const propertiesOnly = keys.every(key => key === WALLPAPER_PROPERTIES_KEY);
         const discoveringUser = keys.length === 1 && keys[0] === WALLPAPER_USER_KEY
             && this.wallpaperSyncPromise && this.wallpaperUser === gs.get<string>(WALLPAPER_USER_KEY, '');
         if (!propertiesOnly && !discoveringUser && this.galleryRequested && this.sourceMode === 'wallpaper') {
             await this.syncWallpaperPlaylist();
         }
-        if (keys.includes('wallpaperStudioWallpaperProperties')) {
+        if (keys.includes(WALLPAPER_PROPERTIES_KEY)) {
             const current = resolveCurrentImagePath(getAppConfig().get<string>('imagePath') || '');
             if (current) { this.scheduleWallpaperPropertyApply(current); }
         }
@@ -211,8 +205,9 @@ export class StudioViewProvider implements WebviewViewProvider {
         _token: CancellationToken
     ): void {
         this.view = view;
-        this.sourceMode = normalizeSourceMode(this.ctx.globalState.get('wallpaperStudioSourceMode'));
-        this.wallpaperConfigPath = this.ctx.globalState.get<string>('wallpaperStudioWallpaperConfig', DEFAULT_WALLPAPER_CONFIG);
+        this.lastAckRevision = 0;
+        this.sourceMode = normalizeSourceMode(this.ctx.globalState.get(SOURCE_MODE_KEY));
+        this.wallpaperConfigPath = this.ctx.globalState.get<string>(WALLPAPER_CONFIG_KEY, DEFAULT_WALLPAPER_CONFIG);
         this.seedAllowedRoots();
         view.webview.options = {
             enableScripts: true,
@@ -281,14 +276,25 @@ export class StudioViewProvider implements WebviewViewProvider {
         return names;
     }
 
-    /** Re-send full state; used by external commands (refresh/home/support). */
+    private postMessage(message: ExtensionMessage, target: WebviewView | undefined = this.view): void {
+        if (!target) { return; }
+        void target.webview.postMessage(message);
+    }
+
+    /** Re-send appearance-only state; avoids resending gallery arrays during slider drags. */
     private pushAppearanceState(): void {
         if (!this.view) { return; }
         const cfg = getAppConfig();
-        void this.view.webview.postMessage({ type: 'state', data: { config: {
-            opacity: resolveCurrentOpacity(cfg.get('opacity') ?? 0),
-            blur: resolveCurrentBlur(cfg.get('blur') ?? 0)
-        } } });
+        this.postMessage({
+            type: 'state',
+            ackRevision: this.lastAckRevision || undefined,
+            data: {
+                config: {
+                    opacity: resolveCurrentOpacity(cfg.get('opacity') ?? 0),
+                    blur: resolveCurrentBlur(cfg.get('blur') ?? 0)
+                }
+            }
+        });
     }
 
     public pushState(includeGallery = true): void {
@@ -331,7 +337,7 @@ export class StudioViewProvider implements WebviewViewProvider {
         })) : [];
 
         const folder = expandPathVariables(cfg.get<string>('randomImageFolder') || '');
-        const removedFolderImages = new Set(gs.get<string[]>('wallpaperStudioFolderRemoved', []) || []);
+        const removedFolderImages = new Set(gs.get<string[]>(FOLDER_REMOVED_KEY, []) || []);
         let folderImages: { path: string; display: string; name: string }[] = [];
         let folderImagesTotal = 0;
         try {
@@ -365,11 +371,12 @@ export class StudioViewProvider implements WebviewViewProvider {
         const pkg = (this.ctx.extension && (this.ctx.extension as any).packageJSON) || {};
         const brandName: string = pkg.displayName || pkg.name || 'wallpaper-studio';
 
-        const message = {
+        const message: Extract<ExtensionMessage, { type: 'state' }> = {
             type: 'state',
+            ackRevision: this.lastAckRevision || undefined,
             data: {
                 // 默认中文：用户在面板里切换过语言才用其选择。
-                locale: (gs.get<string>('wallpaperStudioLocale') as 'en' | 'zh' | undefined) ?? 'zh',
+                locale: (gs.get<string>(LOCALE_KEY) as 'en' | 'zh' | undefined) ?? 'zh',
                 brandLogo,
                 brandName,
                 config: {
@@ -403,8 +410,7 @@ export class StudioViewProvider implements WebviewViewProvider {
                     sizeModel: cfg.get('sizeModel') ?? 'cover',
                     blendModel: cfg.get('blendModel') ?? 'auto',
                     randomImageFolder: cfg.get('randomImageFolder') ?? '',
-                    perWindowBackground: cfg.get('perWindowBackground') ?? true,
-                    backgroundTransition: true
+                    perWindowBackground: cfg.get('perWindowBackground') ?? true
                 },
                 state: {
                     libraryError: getLibraryError(),
@@ -418,11 +424,7 @@ export class StudioViewProvider implements WebviewViewProvider {
                     wallpaperPlaylistName: this.wallpaperPlaylistName,
                     // 播放列表为空的原因（只在 wallpaper 模式有意义）。
                     wallpaperNotice: wallpaperMode ? this.wallpaperNotice : '',
-                    // 加载态不能挂在 wallpaperMode 上：配置刚切换/读取中时它会短暂为 false，
-                    // 面板就会把「正在加载」误判成「没有壁纸」。
                     // 首次加载还没出结果时也必须算加载中：否则解析开始前那几帧会推
-                    // 一条「loading=false + 空列表」的状态，面板闪一下「没有壁纸」。
-                    // 首次读盘还没出结果时也必须算加载中：否则解析开始前那几帧会推
                     // 一条「loading=false + 空列表」的状态，面板闪一下「没有壁纸」。
                     wallpaperLoading: this.wallpaperLoading
                         || (!this.wallpaperLoadedOnce && this.currentSourceMode() === 'wallpaper'),
@@ -446,11 +448,13 @@ export class StudioViewProvider implements WebviewViewProvider {
                 }
             }
         };
-        if (!includeGallery) {
-            const summary: Record<string, unknown> = message.data.state;
-            for (const key of ['localFiles', 'folderImages', 'folderImagesTotal', 'wallpaperPlaylist']) { delete summary[key]; }
+        if (!includeGallery && message.data.state) {
+            delete message.data.state.localFiles;
+            delete message.data.state.folderImages;
+            delete message.data.state.folderImagesTotal;
+            delete message.data.state.wallpaperPlaylist;
         }
-        void this.view.webview.postMessage(message);
+        this.postMessage(message);
     }
 
     /**
@@ -464,7 +468,7 @@ export class StudioViewProvider implements WebviewViewProvider {
         if (!this.view) { return; }
         const post = () => {
             this.wallpaperProgressTimer = undefined;
-            void this.view?.webview.postMessage({
+            this.postMessage({
                 type: 'wallpaper-loading',
                 loading: this.wallpaperLoading,
                 loaded: this.wallpaperLoaded,
@@ -492,10 +496,10 @@ export class StudioViewProvider implements WebviewViewProvider {
             const source = this.toWebviewUri(getPendingBackgroundSelection(getWorkspaceKey()) ?? resolveCurrentImagePath());
             const data = await this.thumbnails.snapshot(source ? ['image:', 'video:', 'scene:'].map(prefix => prefix + source) : []);
             if (this.view !== view) { return; }
-            void view.webview.postMessage({ type: 'thumbnails', data });
+            this.postMessage({ type: 'thumbnails', data }, view);
         } catch (error) {
             console.warn('[WallpaperStudio] Failed to push thumbnails:', error);
-            if (this.view === view) { void view.webview.postMessage({ type: 'thumbnails', data: {} }); }
+            if (this.view === view) { this.postMessage({ type: 'thumbnails', data: {} }, view); }
         }
     }
 
@@ -513,95 +517,12 @@ export class StudioViewProvider implements WebviewViewProvider {
         }, 100);
     }
 
-    /**
-     * 在系统文件资源管理器中定位壁纸文件。
-     *
-     * 直接调用系统自带工具，不依赖 VS Code 内部命令 ——
-     * `revealFileAction` / `revealInExplorer` 在不同版本、不同上下文里可能
-     * 「不抛错但什么也不做」，之前的实现因此表现为点了没反应。
-     *
-     * Windows 用 `explorer.exe /select,"<path>"`（注意它正常退出也会返回 1，不能判错），
-     * macOS 用 `open -R`，Linux 优先 `dbus-send` 的 FileManager1.ShowItems，
-     * 失败时退回打开所在目录。
-     */
     private async revealInExplorer(target: string): Promise<void> {
-        const resolved = path.normalize(target);
-        if (!fs.existsSync(resolved)) {
-            this.toast(`文件不存在，无法打开所在位置：${resolved}`, 'error');
-            return;
-        }
-        const isDirectory = fs.statSync(resolved).isDirectory();
-
-        if (isDirectory) {
-            try {
-                await env.openExternal(Uri.file(resolved));
-                return;
-            } catch (error) {
-                console.warn('[WallpaperStudio] Failed to open folder:', error);
-            }
-        } else {
-            try {
-                const launched = await this.launchSystemReveal(resolved);
-                if (launched) { return; }
-            } catch (error) {
-                console.warn('[WallpaperStudio] System reveal failed:', error);
-            }
-        }
-
-        // 最后兜底：打开所在目录，至少能定位到文件旁边。
-        try {
-            await env.openExternal(Uri.file(path.dirname(resolved)));
-            return;
-        } catch (error) {
-            console.warn('[WallpaperStudio] Failed to open containing folder:', error);
-        }
-        this.toast(`无法打开所在位置：${resolved}`, 'error');
-    }
-
-    /** 平台相关的「在资源管理器中选中文件」。返回 false 表示该平台没有可用手段。 */
-    private launchSystemReveal(resolved: string): Promise<boolean> {
-        return new Promise<boolean>(resolve => {
-            const platform = process.platform;
-            let command: string;
-            let args: string[];
-            if (platform === 'win32') {
-                command = 'explorer.exe';
-                // explorer 对 /select 的解析要求路径带引号且紧跟逗号。
-                args = [`/select,"${resolved}"`];
-            } else if (platform === 'darwin') {
-                command = 'open';
-                args = ['-R', resolved];
-            } else {
-                command = 'dbus-send';
-                args = [
-                    '--session', '--print-reply', '--dest=org.freedesktop.FileManager1',
-                    '--type=method_call',
-                    '/org/freedesktop/FileManager1',
-                    'org.freedesktop.FileManager1.ShowItems',
-                    `array:string:${Uri.file(resolved).toString()}`,
-                    'string:""'
-                ];
-            }
-            try {
-                const child = spawn(command, args, { detached: true, stdio: 'ignore', windowsVerbatimArguments: platform === 'win32' });
-                let settled = false;
-                const done = (value: boolean) => {
-                    if (settled) { return; }
-                    settled = true;
-                    resolve(value);
-                };
-                child.on('error', () => done(false));
-                child.on('exit', code => {
-                    // explorer.exe 成功时也返回 1，不能按退出码判断；只要进程起来了就算成功。
-                    done(platform === 'win32' ? true : code === 0);
-                });
-                child.unref();
-                // Linux 上 dbus 可能长时间不退出，给个短超时避免卡住调用方。
-                setTimeout(() => done(platform !== 'linux'), 1500);
-            } catch {
-                resolve(false);
-            }
+        const errorMessage = await revealPathInSystemExplorer(target, {
+            openPath: filePath => env.openExternal(Uri.file(filePath)),
+            toFileUri: filePath => Uri.file(filePath).toString()
         });
+        if (errorMessage) { this.toast(errorMessage, 'error'); }
     }
 
     /**
@@ -646,7 +567,7 @@ export class StudioViewProvider implements WebviewViewProvider {
 
     /** Programmatic navigation hook for `view/title` menu commands. */
     public navigate(tab: 'home' | 'local' | 'advanced'): void {
-        this.view?.webview.postMessage({ type: 'navigate', tab });
+        this.postMessage({ type: 'navigate', tab });
     }
 
     /** Refresh the current Studio data without switching to the legacy gallery view. */
@@ -664,6 +585,14 @@ export class StudioViewProvider implements WebviewViewProvider {
      */
     private getModeCandidates(mode: SourceMode): string[] {
         return getCandidatesForMode(normalizeSourceMode(mode));
+    }
+
+    private async applyConfigSetting(key: string, value: unknown): Promise<void> {
+        await commands.executeCommand('wallpaperStudio.setConfig', `wallpaperStudio.${key}`, value);
+    }
+
+    private async runBackgroundAction(action: number, targetPath?: string): Promise<void> {
+        await commands.executeCommand('wallpaperStudio.runAction', action, targetPath);
     }
 
     private async handleMessage(value: unknown): Promise<void> {
@@ -691,72 +620,70 @@ export class StudioViewProvider implements WebviewViewProvider {
                 this.pushState();
                 return;
 
-            case 'setSourceMode':
-                if (msg.mode === 'file' || msg.mode === 'folder' || msg.mode === 'wallpaper') {
-                    const mode = normalizeSourceMode(msg.mode);
-                    const generation = this.sourceModeGeneration = (this.sourceModeGeneration || 0) + 1;
-                    const isCurrent = () => generation === this.sourceModeGeneration && this.currentSourceMode() === mode;
-                    cancelBackgroundSelection();
-                    this.sourceMode = mode;
-                    // 所有窗口读取同一份来源模式。
-                    await setSourceMode(mode, isCurrent);
+            case 'setSourceMode': {
+                const mode = normalizeSourceMode(msg.mode);
+                const generation = this.sourceModeGeneration = (this.sourceModeGeneration || 0) + 1;
+                const isCurrent = () => generation === this.sourceModeGeneration && this.currentSourceMode() === mode;
+                cancelBackgroundSelection();
+                this.sourceMode = mode;
+                // 所有窗口读取同一份来源模式。
+                await setSourceMode(mode, isCurrent);
+                if (!isCurrent()) { return; }
+                this.pushState();
+                if (mode === 'wallpaper') {
+                    await this.syncWallpaperPlaylist();
                     if (!isCurrent()) { return; }
-                    this.pushState();
-                    if (mode === 'wallpaper') {
-                        await this.syncWallpaperPlaylist();
-                        if (!isCurrent()) { return; }
-                        // 播放列表空/找不到用户时明确提示，不要停在"什么都没有"。
-                        this.notifyWallpaperNotice();
-                    }
-                    // 切模式后只使用新模式自己的候选；没有候选时必须清空旧模式背景，
-                    // 避免首页继续显示上一模式的路径和预览。
-                    const candidates = this.getModeCandidates(mode);
-                    if (candidates.length) {
-                        const selected = candidates[Math.floor(Math.random() * candidates.length)];
-                        await PickList.applyBackgroundPath(selected, { isCurrent });
-                    } else {
-                        await PickList.applyBackgroundPath('', { isCurrent });
-                    }
-                    this.pushState();
+                    // 播放列表空/找不到用户时明确提示，不要停在"什么都没有"。
+                    this.notifyWallpaperNotice();
                 }
+                // 切模式后只使用新模式自己的候选；没有候选时必须清空旧模式背景，
+                // 避免首页继续显示上一模式的路径和预览。
+                const candidates = this.getModeCandidates(mode);
+                if (candidates.length) {
+                    const selected = candidates[Math.floor(Math.random() * candidates.length)];
+                    await PickList.applyBackgroundPath(selected, { isCurrent });
+                } else {
+                    await PickList.applyBackgroundPath('', { isCurrent });
+                }
+                this.pushState();
                 return;
+            }
 
             case 'readThumbnails': {
                 const view = this.view;
-                if (!view || !Array.isArray(msg.keys) || !Number.isSafeInteger(msg.requestId)) { return; }
-                const keys = msg.keys.filter(key => typeof key === 'string' && key.length <= 10000).slice(0, 64);
+                if (!view) { return; }
+                const keys = msg.keys.filter(key => key.length <= 10000).slice(0, 64);
                 try {
                     const data = await this.thumbnails.snapshot(keys);
-                    if (this.view === view) { void view.webview.postMessage({ type: 'thumbnailLookup', requestId: msg.requestId, data }); }
+                    if (this.view === view) { this.postMessage({ type: 'thumbnailLookup', requestId: msg.requestId, data }, view); }
                 } catch (error) {
                     console.warn('[WallpaperStudio] Thumbnail lookup failed:', error);
-                    if (this.view === view) { void view.webview.postMessage({ type: 'thumbnailLookup', requestId: msg.requestId, data: {} }); }
+                    if (this.view === view) { this.postMessage({ type: 'thumbnailLookup', requestId: msg.requestId, data: {} }, view); }
                 }
                 return;
             }
 
             case 'runAction':
-                if (typeof msg.action === 'number') {
-                    await commands.executeCommand('wallpaperStudio.runAction', msg.action, msg.path);
-                    this.pushState();
-                }
+                await this.runBackgroundAction(msg.action, msg.path);
+                this.pushState();
                 return;
 
             case 'saveDisplayFps':
-                if (await saveDisplayFps(msg.maxFps, msg.overwrite === true)) { PickList.needAutoUpdate(getAppConfig()); }
+                if (await saveDisplayFps(msg.maxFps, msg.overwrite)) { PickList.needAutoUpdate(getAppConfig()); }
                 this.pushState();
                 return;
 
             case 'setConfig':
-                if (typeof msg.key === 'string') {
-                    await commands.executeCommand('wallpaperStudio.setConfig', `wallpaperStudio.${msg.key}`, msg.value);
-                    if (msg.key === 'opacity' || msg.key === 'blur') { this.pushAppearanceState(); }
-                    else { this.pushState(); }
+                await this.applyConfigSetting(msg.key, msg.value);
+                if (typeof msg.revision === 'number') {
+                    this.lastAckRevision = Math.max(this.lastAckRevision, msg.revision);
                 }
+                if (msg.key === 'opacity' || msg.key === 'blur') { this.pushAppearanceState(); }
+                else { this.pushState(); }
                 return;
 
             case 'setGlobalState':
-                if (typeof msg.key === 'string' && WEBVIEW_WRITABLE_STATE_KEYS.has(msg.key)) {
+                if (WEBVIEW_WRITABLE_STATE_KEYS.has(msg.key)) {
                     await this.ctx.globalState.update(msg.key, msg.value);
                     onDidChangeGlobalState.fire();
                 }
@@ -776,12 +703,10 @@ export class StudioViewProvider implements WebviewViewProvider {
                 this.sourceMode = 'wallpaper';
                 // 换了 config.json 就可能换了账号，用户缓存必须作废。
                 this.wallpaperUser = '';
-                await this.ctx.globalState.update('wallpaperStudioWallpaperConfig', filePath);
-                await this.ctx.globalState.update('wallpaperStudioSourceMode', 'wallpaper');
-                await this.ctx.globalState.update('wallpaperStudioWallpaperRemoved', []);
+                await this.ctx.globalState.update(WALLPAPER_CONFIG_KEY, filePath);
+                await this.ctx.globalState.update(SOURCE_MODE_KEY, 'wallpaper');
+                await this.ctx.globalState.update(WALLPAPER_REMOVED_KEY, []);
                 await getAppConfig().update('randomImageFolder', '', true);
-                await this.ctx.globalState.update('wallpaperStudioOnlineFolder', undefined);
-                await this.ctx.globalState.update('wallpaperStudioOnlineImageList', undefined);
                 await this.syncWallpaperPlaylist();
                 this.pushState();
                 return;
@@ -827,79 +752,73 @@ export class StudioViewProvider implements WebviewViewProvider {
                     this.toast('当前模式没有可恢复的上一张壁纸', 'warning');
                     return;
                 }
-                await commands.executeCommand('wallpaperStudio.setConfig', 'wallpaperStudio.imagePath', next);
+                await this.applyConfigSetting('imagePath', next);
                 this.pushState();
                 return;
             }
 
             case 'setWallpaperPinned':
-                if (typeof msg.path === 'string' && typeof msg.pinned === 'boolean' && msg.path) {
+                if (msg.path) {
                     await PickList.setWallpaperPinned(msg.path, msg.pinned);
                     this.pushState(false);
                 }
                 return;
 
             case 'useWallpaper':
-                if (typeof msg.path === 'string') {
-                    await commands.executeCommand('wallpaperStudio.setConfig', 'wallpaperStudio.imagePath', msg.path);
-                    this.pushState();
-                }
+                await this.applyConfigSetting('imagePath', msg.path);
+                this.pushState();
                 return;
 
             case 'removeWallpaper':
                 await this.handleMessage({ type: 'removePlaylistItem', path: msg.path, mode: 'wallpaper' });
                 return;
 
-            case 'removePlaylistItem':
-                if (typeof msg.path === 'string') {
-                    const target = msg.path;
-                    const key = this.normalizePath(target);
-                    // 仅移除对应来源的成员资格，不修改原始壁纸文件。
-                    if (msg.mode === 'wallpaper') {
-                        await removeWallpaper(this.ctx.globalState, target);
-                        await this.syncWallpaperPlaylist();
-                    } else if (msg.mode === 'folder') {
-                        await mutateState(this.ctx.globalState, 'wallpaperStudioFolderRemoved', [] as string[], removed =>
-                            removed.some(item => this.normalizePath(item) === key) ? removed : [...removed, target]);
-                        this.folderCache = undefined;
-                    }
-                    if (msg.mode === 'file') { await removeLocalFile(target); }
-                    // 移除的正好是当前壁纸：自动切到同模式下仍可用的一张，
-                    // 避免界面显示"一个已经不在列表里"的壁纸。
-                    const current = resolveCurrentImagePath(
-                        getAppConfig().get<string>('imagePath') || ''
-                    );
-                    if (current && this.normalizePath(current) === key) {
-                        const next = this.getModeCandidates(this.currentSourceMode())[0] || '';
-                        await commands.executeCommand('wallpaperStudio.setConfig', 'wallpaperStudio.imagePath', next);
-                    }
-                    this.pushState();
+            case 'removePlaylistItem': {
+                const target = msg.path;
+                const key = this.normalizePath(target);
+                // 仅移除对应来源的成员资格，不修改原始壁纸文件。
+                if (msg.mode === 'wallpaper') {
+                    await removeWallpaper(this.ctx.globalState, target);
+                    await this.syncWallpaperPlaylist();
+                } else if (msg.mode === 'folder') {
+                    await mutateState(this.ctx.globalState, FOLDER_REMOVED_KEY, [] as string[], removed =>
+                        removed.some(item => this.normalizePath(item) === key) ? removed : [...removed, target]);
+                    this.folderCache = undefined;
                 }
+                if (msg.mode === 'file') { await removeLocalFile(target); }
+                // 移除的正好是当前壁纸：自动切到同模式下仍可用的一张，
+                // 避免界面显示"一个已经不在列表里"的壁纸。
+                const current = resolveCurrentImagePath(
+                    getAppConfig().get<string>('imagePath') || ''
+                );
+                if (current && this.normalizePath(current) === key) {
+                    const next = this.getModeCandidates(this.currentSourceMode())[0] || '';
+                    await this.applyConfigSetting('imagePath', next);
+                }
+                this.pushState();
                 return;
+            }
 
             case 'cacheThumbnail':
-                if (typeof msg.key === 'string' && typeof msg.value === 'string') {
-                    this.queueThumbnailWrite(msg.key, msg.value);
-                }
+                this.queueThumbnailWrite(msg.key, msg.value);
                 return;
 
             case 'revealInExplorer':
-                if (typeof msg.path === 'string' && msg.path) {
+                if (msg.path) {
                     await this.revealInExplorer(msg.path);
                 }
                 return;
 
             case 'setWallpaperProperty':
-                if (typeof msg.path === 'string' && typeof msg.key === 'string') {
-                    await this.handleMessage({ type: 'setWallpaperProperties', path: msg.path, properties: { [msg.key]: msg.value } });
-                }
+                await this.handleMessage({ type: 'setWallpaperProperties', path: msg.path, properties: { [msg.key]: msg.value }, revision: msg.revision });
                 return;
 
             case 'setWallpaperProperties':
-                if (typeof msg.path === 'string' && msg.properties && typeof msg.properties === 'object') {
-                    await setWallpaperProperties(this.ctx.globalState, msg.path, msg.properties);
-                    this.scheduleWallpaperPropertyApply(msg.path);
+                await setWallpaperProperties(this.ctx.globalState, msg.path, msg.properties);
+                if (typeof msg.revision === 'number') {
+                    this.lastAckRevision = Math.max(this.lastAckRevision, msg.revision);
                 }
+                this.scheduleWallpaperPropertyApply(msg.path);
                 return;
 
             case 'resetAll':
@@ -907,9 +826,7 @@ export class StudioViewProvider implements WebviewViewProvider {
                 return;
 
             case 'openExternal':
-                if (typeof msg.url === 'string' && /^https:\/\//i.test(msg.url)) {
-                    await env.openExternal(Uri.parse(msg.url));
-                }
+                await env.openExternal(Uri.parse(msg.url));
                 return;
 
             case 'scenePreviewPage':
@@ -1000,36 +917,12 @@ export class StudioViewProvider implements WebviewViewProvider {
         await resetSharedLibrary();
         if (!(await clearRuntimeState())) { throw new Error('Failed to reset background state'); }
         await ensureWorkspaceRecord();
-        const stateKeys = [
-            LOCAL_FILES_KEY,
-            'wallpaperStudioRecentImages',
-            'wallpaperStudioWallpaperRemoved',
-            'wallpaperStudioWallpaperProperties',
-            'wallpaperStudioFolderRemoved',
-            'wallpaperStudioOnlineFolder',
-            'wallpaperStudioOnlineImageList',
-            'wallpaperStudioWallpaperConfig',
-            WALLPAPER_USER_KEY,
-            WALLPAPER_PLAYLIST_KEY,
-            'wallpaperStudioWallpaperEnabled',
-            'wallpaperStudioSourceMode',
-            'wallpaperStudioSingleImageSource',
-            'wallpaperStudio.windowImages',
-            'wallpaperStudio.workspaceImages',
-            'wallpaperStudio.workspacePaths',
-            'wallpaperStudio.globalImage',
-            'wallpaperStudio.windowOpacity',
-            'wallpaperStudio.workspaceOpacity',
-            'wallpaperStudio.windowBlur',
-            'wallpaperStudio.workspaceBlur',
-            'wallpaperStudioCacheReset20261101-v2'
-        ];
-        for (const key of stateKeys) {
+        for (const key of RESETTABLE_GLOBAL_STATE_KEYS) {
             await this.ctx.globalState.update(key, undefined);
         }
-        await this.thumbnails.clear();
-        await clearAllWallpaperCaches();
+        await clearAllWallpaperCaches(this.thumbnails);
 
+        this.lastAckRevision = 0;
         this.wallpaperEntries = [];
         this.wallpaperUser = '';
         this.wallpaperPlaylistNames = [];
@@ -1047,7 +940,10 @@ export class StudioViewProvider implements WebviewViewProvider {
         await resetSettings();
 
         // 面板侧的缩略图 / 场景首帧 / 界面偏好也要一起丢掉。
-        try { await this.view?.webview.postMessage({ type: 'purgeLocalCache' }); } catch { /* view 可能已销毁 */ }
+        try {
+            const purge: ExtensionMessage = { type: 'purgeLocalCache' };
+            await this.view?.webview.postMessage(purge);
+        } catch { /* view 可能已销毁 */ }
 
         onDidChangeGlobalState.fire();
         this.pushState();
@@ -1060,9 +956,9 @@ export class StudioViewProvider implements WebviewViewProvider {
     }
 
     /** 面板右下角的轻量提示（避免用系统弹窗打断操作）。 */
-    private toast(text: string, level: 'info' | 'warning' | 'error' = 'info'): void {
+    private toast(text: string, level: ToastLevel = 'info'): void {
         try {
-            void this.view?.webview.postMessage({ type: 'toast', text, level });
+            this.postMessage({ type: 'toast', text, level });
         } catch {
             // 视图已销毁时忽略。
         }
@@ -1226,27 +1122,28 @@ export class StudioViewProvider implements WebviewViewProvider {
      * 页面写在统一用户缓存目录，发送前注册为 webview 允许根。
      */
     private async sendScenePreviewPage(): Promise<void> {
-        const webview = this.view?.webview;
-        if (!webview) { return; }
+        const view = this.view;
+        const webview = view?.webview;
+        if (!view || !webview) { return; }
         try {
             const { filePath, regenerated } = await ensureWallpaperScenePreviewPage(
                 this.ctx.extensionPath,
                 CACHE_ROOT
             );
             this.ensureRootForFile(filePath);
-            webview.postMessage({
+            this.postMessage({
                 type: 'scenePreviewPage',
                 uri: webview.asWebviewUri(Uri.file(filePath)).toString() + `?runtime=${fs.statSync(filePath).mtimeMs}`,
                 // 面板把这份页面写进 srcdoc 时必须给内联脚本补上同一个 nonce。
                 nonce: this.webviewNonce,
                 regenerated
-            });
+            }, view);
         } catch (error) {
-            webview.postMessage({
+            this.postMessage({
                 type: 'scenePreviewPage',
                 uri: '',
                 error: error instanceof Error ? error.message : String(error)
-            });
+            }, view);
         }
     }
 
@@ -1329,58 +1226,12 @@ export class StudioViewProvider implements WebviewViewProvider {
     }
 
     private getHtml(webview: Webview): string {
-        const indexFile = path.join(this.ctx.extensionPath, 'webview-dist', 'index.html');
-        let html = '';
-        try {
-            // 500KB 的构建产物：进程内只读一次，面板重开时不再走磁盘。
-            if (!StudioViewProvider.indexHtmlCache || StudioViewProvider.indexHtmlPath !== indexFile) {
-                StudioViewProvider.indexHtmlCache = fs.readFileSync(indexFile, 'utf8');
-                StudioViewProvider.indexHtmlPath = indexFile;
-            }
-            html = StudioViewProvider.indexHtmlCache;
-        } catch {
-            return this.fallbackHtml('webview-dist/index.html not found. Run `npm run build:webview`.');
-        }
-
-        const nonce = crypto.randomBytes(16).toString('base64');
-        this.webviewNonce = nonce;
-        // img-src/media-src 不放开 https:：所有预览都必须引用下载到本地的缓存副本，
-        // 否则面板每次刷新都会回源云存储。frame-src 仍需 https 供在线图库 iframe 使用。
-        // connect-src 只放开 cspSource：场景包预览要把 .pkg 读进内存再丢给渲染器，
-        // 走的正是这个 scheme 的 fetch。场景页 iframe 也来自 cspSource。
-        //
-        // 场景首帧预览作为 srcdoc 子框架运行，会**继承这份策略**，所以这里要放开场景
-        // 运行时真正用到的东西：WebWallGL 用 new Function 编译场景脚本（unsafe-eval）、
-        // 用 blob: 建 Worker、用 blob: 取纹理和字体。不放开的话子框架里一个都跑不起来。
-        const csp = [
-            `default-src 'none'`,
-            `img-src ${webview.cspSource} data: blob:`,
-            `media-src ${webview.cspSource} data: blob:`,
-            `style-src ${webview.cspSource} 'unsafe-inline'`,
-            `font-src ${webview.cspSource} data: blob:`,
-            `script-src 'nonce-${nonce}' 'unsafe-eval'`,
-            `connect-src ${webview.cspSource} data: blob:`,
-            `worker-src ${webview.cspSource} blob:`,
-            `frame-src ${webview.cspSource}`
-        ].join('; ');
-
-        // Always use our own CSP so the nonce below matches; drop any CSP shipped in the build.
-        html = html.replace(/<meta[^>]+http-equiv=["']Content-Security-Policy["'][^>]*>/gi, '');
-        html = html.replace(/<head[^>]*>/i, m => `${m}\n<meta http-equiv="Content-Security-Policy" content="${csp}">\n<meta name="wallpaper-studio-source-mode" content="${this.currentSourceMode()}">\n<meta name="wallpaper-studio-view-session" content="${nonce}">`);
-
-        // Stamp nonce on every inline/external script.
-        // The lookahead requires a real tag start (`<script>` / `<script ...` / `<script/`):
-        // 面板 bundle 里只要出现字面量 "<script"（例如正则表达式字面量），不这样收窄就会
-        // 把 nonce 注进字符串中间，产出 `Invalid regular expression flags` 这类语法错误。
-        html = html.replace(/<script(?=[\s>/])(?![^>]*\bnonce=)/gi, m => `${m} nonce="${nonce}"`);
-
-        return html;
-    }
-
-    private fallbackHtml(msg: string): string {
-        return `<!doctype html><html><body style="font-family:sans-serif;padding:16px;color:#ccc;background:#1e1e1e">
-            <h3>Wallpaper Studio Studio</h3>
-            <p>${msg}</p>
-        </body></html>`;
+        const result = buildStudioWebviewHtml({
+            extensionPath: this.ctx.extensionPath,
+            cspSource: webview.cspSource,
+            sourceMode: this.currentSourceMode()
+        });
+        this.webviewNonce = result.nonce;
+        return result.html;
     }
 }

@@ -2,7 +2,7 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as lockfile from 'proper-lockfile';
-import { CACHE_ROOT } from './cachePaths';
+import { CACHE_ROOT, workspaceKeyToCssToken } from './cachePaths';
 import { atomicWriteTextSync } from './atomicWrite';
 import { acquireFileLock } from './cancellation';
 
@@ -60,7 +60,7 @@ export function activeWorkspaceTokens(): Set<string> {
     const runtimeFile = path.join(CACHE_ROOT, 'runtime.json');
     if (fs.existsSync(runtimeFile)) {
         const runtime = JSON.parse(fs.readFileSync(runtimeFile, 'utf8'));
-        Object.keys(runtime.workspaceImages || {}).forEach(key => active.add(key === 'no-workspace' ? 'noworkspace' : key));
+        Object.keys(runtime.workspaceImages || {}).forEach(key => active.add(workspaceKeyToCssToken(key)));
     }
     if (!fs.existsSync(presenceDir)) { return active; }
     for (const name of fs.readdirSync(presenceDir)) {

@@ -18,10 +18,10 @@ export async function backupWallpaperState(): Promise<string> {
 }
 
 /** Delete only generated cache files, using the same locks as their writers. */
-export async function clearAllWallpaperCaches(): Promise<void> {
+export async function clearAllWallpaperCaches(thumbnails?: ThumbnailStore): Promise<void> {
     clearPlaylistSnapshot();
     disposeSceneTransport();
     await clearWallpaperSceneCache();
-    await new ThumbnailStore(CACHE_ROOT).clear();
+    await (thumbnails ?? new ThumbnailStore(CACHE_ROOT)).clear();
     await clearWallpaperScenePreview();
 }

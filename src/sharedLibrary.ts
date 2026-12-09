@@ -1,19 +1,15 @@
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
-import * as lockfile from 'proper-lockfile';
 import { EventEmitter, ExtensionContext, Memento } from 'vscode';
 import { atomicWriteTextSync } from './atomicWrite';
+import { resolveDataDir } from './cachePaths';
+import { fileStatSignature, watchJsonFile, withJsonFileLock } from './jsonFileStore';
 import { setLibraryError } from './libraryHealth';
+import { LIBRARY_KEYS } from './storageKeys';
 export { getLibraryError, onDidChangeLibraryStatus } from './libraryHealth';
+export { LIBRARY_KEYS } from './storageKeys';
 
-const FILE = path.join(process.env.WALLPAPER_STUDIO_DATA_DIR || path.join(os.homedir(), '.wallpaper-studio'), 'library.json');
-export const LIBRARY_KEYS = [
-    'wallpaperStudioSourceMode', 'wallpaperStudioLocalFiles',
-    'wallpaperStudioWallpaperConfig', 'wallpaperStudioWallpaperUser',
-    'wallpaperStudioWallpaperPlaylist',
-    'wallpaperStudioWallpaperRemoved', 'wallpaperStudioFolderRemoved', 'wallpaperStudioWallpaperProperties'
-];
+const FILE = path.join(resolveDataDir(), 'library.json');
 const keys = new Set(LIBRARY_KEYS);
 type Values = Record<string, unknown>;
 interface Library { version: number; values: Values; }
@@ -25,7 +21,7 @@ let diskCache: Library | undefined;
 function read(): Library | undefined {
     if (!fs.existsSync(FILE)) { return undefined; }
     const stat = fs.statSync(FILE);
-    const signature = [stat.size, stat.mtimeMs, stat.ctimeMs, stat.ino].join(':');
+    const signature = fileStatSignature(stat, true);
     if (signature === diskSignature && diskCache) { return diskCache; }
     const data = JSON.parse(fs.readFileSync(FILE, 'utf8'));
     if (data.version !== 1 || !data.values || typeof data.values !== 'object' || Array.isArray(data.values)) {
@@ -36,9 +32,7 @@ function read(): Library | undefined {
     return data;
 }
 async function locked<T>(fn: () => T): Promise<T> {
-    fs.mkdirSync(path.dirname(FILE), { recursive: true });
-    const release = await lockfile.lock(FILE, { realpath: false, retries: { retries: 12, minTimeout: 25, maxTimeout: 250 }, stale: 5000 });
-    try { return fn(); } finally { await release(); }
+    return withJsonFileLock(FILE, fn, { retries: 12, stale: 5000, fsImpl: fs });
 }
 
 /** Route only library keys to shared storage; other VS Code state retains its original scope. */
@@ -104,12 +98,10 @@ export async function createSharedLibraryContext(context: ExtensionContext): Pro
             return typeof value === 'function' ? value.bind(target) : value;
         }
     }) as Memento & ExtensionContext['globalState'];
-    const listener = () => {
+    context.subscriptions.push(watchJsonFile(FILE, () => {
         try { const latest = read(); if (latest) { accept(latest); } }
         catch (error) { setLibraryError(error); console.warn('[WallpaperStudio] Shared library reload skipped:', error); }
-    };
-    fs.watchFile(FILE, { interval: 500, persistent: false }, listener);
-    context.subscriptions.push({ dispose: () => fs.unwatchFile(FILE, listener) });
+    }, { interval: 500, fsImpl: fs }));
     // VS Code freezes context.globalState. A proxy over context cannot replace
     // that value without violating Proxy invariants and aborting activation.
     return new Proxy({} as ExtensionContext, {

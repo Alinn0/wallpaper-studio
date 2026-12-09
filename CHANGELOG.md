@@ -4,8 +4,20 @@
 -->
 ## 更新日志
 
-> **版本说明**：Wallpaper Studio 是一个独立项目，扩展 ID 为 `Alinn.wallpaper-studio`。
+> **版本说明**：Wallpaper Studio 是一个独立项目，扩展 ID 为 `Alin0907.wallpaper-studio`。
 > 版本号自 `1.0.0` 起算，与上游 `background-cover` 的版本序列无关。
+
+#### ver 1.0.5 (2026/12/09)
+
+- **修复远程开发窗口下场景背景无法渲染**：在桌面端通过远程资源管理器（Remote - SSH / WSL / Dev Containers / Tunnels）连接远程服务器时，扩展默认运行在本机 UI 端，现改为按运行时 `extensionKind` 区分宿主位置，场景包直连本机 WebSocket 临时端口并保留本地启动缓存；仅在远端 Workspace 端或 Web / `code-server` 端时通过 `asExternalUri` 转发。
+- **升级 WebWallGL 引擎至 `3.2.0`**（自 `3.0.2` 升级）：
+  - 提升场景装载首帧性能（着色器程序预建与 `KHR_parallel_shader_compile` 并行编译、程序化贴图合成提速、延迟创建 `AudioContext`、缓存 `MAX_TEXTURE_SIZE`）；
+  - 修复单张贴图加载失败拖垮整张挂载、`TEXB0004` 条件变体纹理兼容、文字层与效果 pass 裁切/黑块、additive 图层逐帧变白块、字体路径回退及限帧调度等问题。
+- **架构重构与稳定性修复**：
+  - 修复工作台 `pointerleave` 事件监听器和 `setInterval` 清理泄漏、面板场景预览 `bridge.on` 重复注册、POSIX 卸载路径转义、列表缩略图双写与重复滚动监听；
+  - 面板与宿主同步引入递增 `revision` / `ackRevision` 机制消除滑块回弹，补全双向消息强类型协议；
+  - 抽离公共 JSON 文件锁与监听、存储键常量、提权文件 IO、系统资源管理器定位、Webview HTML/CSP 组装及 Canvas 缩略图模块，消除循环依赖与冗余轮询。
+- **文档与仓库整理**：重写精简 `README.MD` 使用与构建说明，清理历史日志、旧安装包与冗余开发文档。
 
 #### ver 1.0.4 (2026/12/06)
 

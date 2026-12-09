@@ -1,7 +1,17 @@
 import { MEDIA_HANDOFF_JS } from './mediaHandoff';
 import { IMAGE_FADE_JS, PRELOAD_IMAGE_JS } from './loaderFragments';
+import {
+    CUSTOM_SCENE_HTML_FILE_NAME,
+    RELOAD_TRIGGER_PREFIX,
+    SCENE_CONFIG_END,
+    SCENE_CONFIG_START,
+    VIDEO_CONFIG_END,
+    VIDEO_CONFIG_START,
+    escapeRegExp
+} from './patchCleanup';
 import { SCENE_CONTINUITY_JS } from './sceneContinuity';
 import { STARTUP_BACKGROUND_JS } from './startupBackground';
+import { createAssetUrlResolverJs } from './workbenchUrlResolve';
 
 interface RuntimeOptions {
     escapedDesktopUrl: string;
@@ -26,12 +36,15 @@ export function createWorkbenchRuntime(options: RuntimeOptions): string {
         (function() {
             const runtime = {
                 timers: [],
+                intervals: [],
                 listeners: [],
                 observers: [],
                 originalOpen: null,
                 dispose: function() {
                     this.timers.forEach(id => clearTimeout(id));
                     this.timers = [];
+                    this.intervals.forEach(id => clearInterval(id));
+                    this.intervals = [];
                     this.listeners.forEach(item => {
                         try {
                             item.target.removeEventListener(item.type, item.handler, item.options);
@@ -52,10 +65,6 @@ export function createWorkbenchRuntime(options: RuntimeOptions): string {
                         window.open = this.originalOpen;
                     }
                     this.originalOpen = null;
-                    try {
-                    } catch (e) {
-                        // ignore teardown failures
-                    }
                     // Keep the currently rendered scene alive while the dynamic
                     // loader is replaced. The new loader will reuse it when the
                     // CSS still points to the same scene, or dispose it after a
@@ -80,7 +89,7 @@ export function createWorkbenchRuntime(options: RuntimeOptions): string {
             }
 
             function registerInterval(id) {
-                runtime.timers.push(id);
+                runtime.intervals.push(id);
                 return id;
             }
 
@@ -135,93 +144,14 @@ export function createWorkbenchRuntime(options: RuntimeOptions): string {
                 return value.split(relativePlaceholder).join(baseHref);
             }
 
-            function deriveFromScript() {
-                if (typeof document === 'undefined') {
-                    return undefined;
-                }
-
-                const buildFromSrc = (src) => {
-                    try {
-                        return new URL(cssFileName, src).toString();
-                    } catch (error) {
-                        console.error('[WallpaperStudio] Script URL resolve error:', error);
-                        return undefined;
-                    }
-                };
-
-                const current = document.currentScript;
-                if (current && current.src) {
-                    const candidate = buildFromSrc(current.src);
-                    if (candidate) {
-                        return candidate;
-                    }
-                }
-
-                const scripts = document.getElementsByTagName ? document.getElementsByTagName('script') : [];
-                for (let i = scripts.length - 1; i >= 0; i--) {
-                    const tag = scripts[i];
-                    if (tag && tag.src && tag.src.indexOf(workbenchJsName) !== -1) {
-                        const candidate = buildFromSrc(tag.src);
-                        if (candidate) {
-                            return candidate;
-                        }
-                    }
-                }
-
-                return undefined;
-            }
-
-            const resolveCssUrl = () => {
-                const scriptResolved = deriveFromScript();
-                if (scriptResolved) {
-                    return scriptResolved;
-                }
-
-                const relativePath = relativeCssPath;
-                if (relativePath) {
-                    const bases = [];
-                    const monacoEnv = typeof globalThis !== 'undefined' ? globalThis.MonacoEnvironment || {} : {};
-                    if (monacoEnv.baseUrl) {
-                        bases.push(monacoEnv.baseUrl);
-                    }
-                    if (monacoEnv.appOrigin) {
-                        bases.push(monacoEnv.appOrigin);
-                    }
-                    if (typeof document !== 'undefined' && document.baseURI) {
-                        bases.push(document.baseURI);
-                    }
-                    if (typeof window !== 'undefined' && window.location) {
-                        const { origin, href } = window.location;
-                        if (origin) {
-                            bases.push(origin + '/');
-                        }
-                        if (href) {
-                            const slashIndex = href.lastIndexOf('/');
-                            if (slashIndex !== -1) {
-                                bases.push(href.substring(0, slashIndex + 1));
-                            }
-                        }
-                    }
-
-                    for (const base of bases) {
-                        try {
-                            return new URL(relativePath, base).toString();
-                        } catch (error) {
-                            console.error('[WallpaperStudio] Base URL failed:', error);
-                        }
-                    }
-
-                    if (!relativePath.startsWith('http')) {
-                        try {
-                            return new URL(relativePath, '/').toString();
-                        } catch (error) {
-                            console.error('[WallpaperStudio] Relative URL failed:', error);
-                        }
-                    }
-                }
-
-                return cssDesktopUrl;
-            };
+            ${createAssetUrlResolverJs({
+                fileNameVar: 'cssFileName',
+                workbenchJsNameVar: 'workbenchJsName',
+                relativePathVar: 'relativeCssPath',
+                desktopUrlVar: 'cssDesktopUrl',
+                resolverName: 'resolveCssUrl',
+                logLabel: 'CSS'
+            })}
             const cssUrl = resolveCssUrl();
             const cssBaseHref = getCssBaseHref(cssUrl);
             ${STARTUP_BACKGROUND_JS}
@@ -271,7 +201,7 @@ export function createWorkbenchRuntime(options: RuntimeOptions): string {
              * 所以"预览清晰、背景模糊"其实是贴图被压了。
              */
             const sceneRendererUrl = (() => {
-                const url = new URL('./wallpaper-studio-scene.html', import.meta.url);
+                const url = new URL('./${CUSTOM_SCENE_HTML_FILE_NAME}', import.meta.url);
                 url.searchParams.set('resources', 'native');
                 url.searchParams.set('runtime', 'handoff-20261120');
                 return url.toString();
@@ -364,7 +294,7 @@ export function createWorkbenchRuntime(options: RuntimeOptions): string {
                 if (!handler) return;
                 const root = targetWindow.document && targetWindow.document.documentElement;
                 for (const type of state.pointerListenerTypes || []) {
-                    const target = (type === 'mouseleave' && root) ? root : targetWindow;
+                    const target = ((type === 'mouseleave' || type === 'pointerleave') && root) ? root : targetWindow;
                     try {
                         target.removeEventListener(type, handler);
                     } catch (error) {
@@ -742,11 +672,6 @@ export function createWorkbenchRuntime(options: RuntimeOptions): string {
             let lastCssLoadAt = 0;
             let forceCssReload = false;
 
-            function withCacheBust(url) {
-                const sep = url.indexOf('?') === -1 ? '?' : '&';
-                return url + sep + 't=' + Date.now();
-            }
-
             /**
              * 配置块写盘时为了模板字符串安全会把反引号和 \${ 转义，直接 JSON.parse 会失败。
              * 这里先按原样解析，失败再用字符码还原一次，避免一次配置失败就整段失效。
@@ -783,7 +708,7 @@ export function createWorkbenchRuntime(options: RuntimeOptions): string {
                     const resolvedCss = replaceRelativeTokens(css, getCssBaseHref(currentCssUrl) || cssBaseHref);
                     lastCss = resolvedCss;
 
-                    const match = resolvedCss.match(/\\/\\*wallpaper-studio-video-start\\*\\/([\\s\\S]*?)\\/\\*wallpaper-studio-video-end\\*\\//);
+                    const match = resolvedCss.match(new RegExp(${JSON.stringify(escapeRegExp(VIDEO_CONFIG_START) + '([\\s\\S]*?)' + escapeRegExp(VIDEO_CONFIG_END))}));
                     if (match) {
                         const config = parseConfigText(match[1]);
                         if (config && typeof config === 'object') {
@@ -797,7 +722,7 @@ export function createWorkbenchRuntime(options: RuntimeOptions): string {
                         lastVideoConfig = null;
                     }
 
-                    const sceneMatch = resolvedCss.match(/\\/\\*wallpaper-studio-scene-start\\*\\/([\\s\\S]*?)\\/\\*wallpaper-studio-scene-end\\*\\//);
+                    const sceneMatch = resolvedCss.match(new RegExp(${JSON.stringify(escapeRegExp(SCENE_CONFIG_START) + '([\\s\\S]*?)' + escapeRegExp(SCENE_CONFIG_END))}));
                     if (sceneMatch) {
                         const config = parseConfigText(sceneMatch[1]);
                         if (config && typeof config === 'object') {
@@ -843,24 +768,23 @@ export function createWorkbenchRuntime(options: RuntimeOptions): string {
             try {
                 const handleReloadTrigger = (target) => {
                         // Check text content of the mutated node
-                        if (target.textContent && target.textContent.includes('wallpaper-studio-reload-trigger')) {
+                        if (target.textContent && target.textContent.includes('${RELOAD_TRIGGER_PREFIX}')) {
                             // ':js:' means the dynamic bundle itself changed and must be
                             // re-imported; a CSS-only change just refreshes the stylesheet
                             // so the injected runtime keeps its state.
-                            const triggerMatch = target.textContent.match(/wallpaper-studio-reload-trigger:(css|js):\\d+:([0-9a-z]+)/i);
+                            const triggerMatch = target.textContent.match(/${RELOAD_TRIGGER_PREFIX}:(css|js):\\d+:([0-9a-z]+)/i);
                             if (!triggerMatch || window.__wallpaperStudioLastTrigger === triggerMatch[0]) return false;
                             window.__wallpaperStudioLastTrigger = triggerMatch[0];
                             window.__wallpaperStudioHostReady = true;
                             if (triggerMatch && triggerMatch[2]) {
                                 window.__wallpaperStudioCssUrl = cssUrlForToken(triggerMatch[2]);
                             }
-                            const wantsJsReload = target.textContent.includes('wallpaper-studio-reload-trigger:js:');
+                            const wantsJsReload = target.textContent.includes('${RELOAD_TRIGGER_PREFIX}:js:');
                             const bootstrap = window.__wallpaperStudioBootstrap;
                             if (wantsJsReload && bootstrap && typeof bootstrap.reload === 'function') {
                                 bootstrap.reload();
                             } else {
                                 scheduleLoadCss('statusbar', 0, true);
-                                scheduleLoadCss('statusbar-followup', 600);
                             }
                             return true;
                         }
@@ -900,31 +824,27 @@ export function createWorkbenchRuntime(options: RuntimeOptions): string {
                 console.error('[WallpaperStudio] Observer error:', e);
             }
 
-            // 2. Backup Hook: Check on window focus
-            // This ensures that if the status bar trigger is missed, the background updates when the user interacts with the window
+            // 2. Backup Hook: Check on window focus / visibility return
+            // This ensures that if the status bar trigger is missed, the background updates when returning to the window.
             registerListener(window, 'focus', () => {
                 if (Date.now() - lastCssLoadAt > 800) {
                     scheduleLoadCss('focus', 0);
                 }
             });
             registerListener(document, 'visibilitychange', () => {
-                if (!document.hidden) {
+                if (!document.hidden && Date.now() - lastCssLoadAt > 800) {
                     scheduleLoadCss('visibility', 0);
                 }
             });
-            registerListener(document, 'pointerdown', () => {
-                if (Date.now() - lastCssLoadAt > 1500) {
-                    scheduleLoadCss('pointer', 0);
-                }
-            }, { passive: true });
 
             let startupPolls = 0;
             const startupPoll = registerInterval(setInterval(() => {
+                if (window.__wallpaperStudioHostReady || startupPolls >= 6) {
+                    clearInterval(startupPoll);
+                    return;
+                }
                 startupPolls++;
                 scheduleLoadCss('startup-poll', 0);
-                if (startupPolls >= 6) {
-                    clearInterval(startupPoll);
-                }
             }, 2000));
 
         })();

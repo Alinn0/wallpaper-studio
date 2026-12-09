@@ -22,6 +22,7 @@ import { disposeSceneTransport } from './sceneTransport';
 import { migrateLegacyThumbnails } from './cacheMigration';
 import { setContext } from './global';
 import { CUSTOM_JS_FILE_PATH, collectStaleWindowCssFiles, detectPatchState } from './FileDom';
+import { EXTENSION_ID } from './patchCleanup';
 import { StudioViewProvider } from './StudioViewProvider';
 import { ensureWorkspaceRecord, hasCurrentImageRecord, resolveCurrentImagePath, setCurrentBlur, setCurrentOpacity, getStagedImagePath, setStagedImagePath } from './windowBackground';
 import { cancelBackgroundSelection } from './backgroundSelection';
@@ -90,7 +91,7 @@ export async function activate(context: ExtensionContext) {
 					console.warn('[WallpaperStudio] failed to restore missing loader:', error);
 				}
 			} else if (hasImage && patchOutdated) {
-				const ex: Extension<any> | undefined = extensions.getExtension('Alin0907.wallpaper-studio');
+				const ex: Extension<any> | undefined = extensions.getExtension(EXTENSION_ID);
 				const extensionVersion: string = ex ? ex.packageJSON['version'] : '';
 				window.showInformationMessage(
 					`WallpaperStudio ${extensionVersion || ''}：检测到背景补丁缺失或版本过旧，需要重新应用。是否立即执行？ / WallpaperStudio ${extensionVersion || ''}: Background patch is missing or outdated. Apply it now?`,

@@ -1,18 +1,14 @@
+import { createEvent } from './events';
+
 /** Transient UI selection; successful backgrounds remain the only persisted history. */
 interface Selection { path: string; workspace: string | undefined; controller: AbortController; }
 let pending: Selection | undefined;
-const listeners = new Set<() => void>();
+const selectionChanges = createEvent<void>();
+
+export const onDidChangeBackgroundSelection = selectionChanges.event;
 
 function changed(): void {
-    for (const listener of listeners) {
-        try { listener(); }
-        catch (error) { console.warn('[WallpaperStudio] Selection observer failed:', error); }
-    }
-}
-
-export function onDidChangeBackgroundSelection(listener: () => void): { dispose(): void } {
-    listeners.add(listener);
-    return { dispose: () => { listeners.delete(listener); } };
+    selectionChanges.fire();
 }
 
 export function getPendingBackgroundSelection(workspace: string | undefined): string | undefined {

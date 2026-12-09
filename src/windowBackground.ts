@@ -1,12 +1,11 @@
 import * as crypto from 'crypto';
 import * as path from 'path';
 import { ConfigurationTarget, env, workspace, WorkspaceConfiguration } from 'vscode';
+import { NO_WORKSPACE_KEY, workspaceKeyToCssToken } from './cachePaths';
 import { onDidChangeGlobalState } from './global';
 import { getAppConfig } from './settingsStore';
 import { readRuntimeState, updateRuntimeState } from './runtimeStore';
 import { normalizeComparablePath } from './pathComparison';
-
-const NO_WORKSPACE_KEY = 'no-workspace';
 
 // Limit retained workspace records; transient overrides remain in this host only.
 const MAX_WORKSPACE_RECORDS = 40;
@@ -68,8 +67,7 @@ export function getWindowCssFileName(): string {
 
 /** CSS is shared by windows in the same folder and isolated across folders. */
 export function getWorkspaceCssToken(): string {
-    const workspaceKey = getWorkspaceKey();
-    return workspaceKey === NO_WORKSPACE_KEY ? 'noworkspace' : (workspaceKey || 'noworkspace');
+    return workspaceKeyToCssToken(getWorkspaceKey());
 }
 
 function readImageMap(): Record<string, string> {

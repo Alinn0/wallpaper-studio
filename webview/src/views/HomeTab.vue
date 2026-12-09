@@ -149,8 +149,9 @@ import { useScenePreview } from '../composables/useScenePreview';
 import { getProjectCover, projectCoverKey, requestProjectCover } from '../composables/useProjectCover';
 import { useDisplayFps } from '../composables/useDisplayFps';
 import { getThumbnail, setThumbnail, thumbnailRevision, ensureThumbnails, isThumbnailReady, setCurrentPreviewKeys } from '../composables/useThumbnailCache';
-import { config, state, type WallpaperProperty } from '../composables/useStore';
+import { config, state, nextRevision, clearRevision, isRevisionPending, type WallpaperProperty } from '../composables/useStore';
 import { isVideoPath, isWallpaperPkgPath } from '../utils/media';
+import { renderThumbnailDataUrl } from '../utils/thumbnail';
 import { mediaPathKey } from '../../../src/mediaTypes';
 
 const { t } = useI18n();
@@ -161,7 +162,8 @@ function onTargetFpsChange(value: number | undefined) {
     if (value === undefined || !Number.isFinite(value)) { return; }
     const fps = Math.max(15, Math.min(refreshLimit.value, Math.round(value)));
     config.targetFps = fps;
-    bridge.post({ type: 'setConfig', key: 'targetFps', value: fps });
+    const revision = typeof nextRevision === 'function' ? nextRevision('config', 'targetFps') : undefined;
+    bridge.post({ type: 'setConfig', key: 'targetFps', value: fps, ...(revision !== undefined ? { revision } : {}) });
 }
 const settingsOpen = ref<string[]>([]);
 /**
@@ -180,8 +182,6 @@ const PAN_DEFAULT = 100;
 const cameraPanX = ref(PAN_DEFAULT);
 const cameraPanY = ref(PAN_DEFAULT);
 let viewOffsetTimer: ReturnType<typeof setTimeout> | undefined;
-/** 用户正在拖拽 XY 时，扩展回推的旧值不能把滑块拽回去。 */
-let xyDirtyUntil = 0;
 const selectedMode = computed({
     get: () => state.sourceMode,
     set: (value: 'file' | 'folder' | 'wallpaper') => { state.sourceMode = value; }
@@ -244,14 +244,15 @@ function clampRange(value: number, min: number, max: number): number {
 }
 
 function syncViewOffsets() {
-    if (Date.now() < xyDirtyUntil) { return; }
+    if (viewOffsetTimer || isRevisionPending?.('config', 'imageProperties')) { return; }
     cameraPanX.value = readViewValue('wallpaperstudio_pan_x', PAN_MIN, PAN_MAX, PAN_DEFAULT);
     cameraPanY.value = readViewValue('wallpaperstudio_pan_y', PAN_MIN, PAN_MAX, PAN_DEFAULT);
 }
 
 watch(currentKey, () => {
     // 换壁纸（手动 / 随机 / 自动轮播）时立刻接受新壁纸的 XY 记录。
-    xyDirtyUntil = 0;
+    if (viewOffsetTimer) { clearTimeout(viewOffsetTimer); viewOffsetTimer = undefined; }
+    clearRevision?.('config', 'imageProperties');
     syncViewOffsets();
 });
 watch(properties, syncViewOffsets);
@@ -264,27 +265,13 @@ const emptyText = computed(() => {
 
 const isThumbnailGenerating = ref(false);
 
-/** 首页和列表共用同一组缓存键与缩略图尺寸。 */
-const THUMB_WIDTH = 640;
-const THUMB_HEIGHT = 360;
-function fitThumbSize(width: number, height: number): { width: number; height: number } {
-    if (!width || !height) { return { width: THUMB_WIDTH, height: THUMB_HEIGHT }; }
-    const scale = Math.min(THUMB_WIDTH / width, THUMB_HEIGHT / height, 1);
-    return { width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) };
-}
-
 function captureImageThumb(event: Event) {
     const img = event.currentTarget as HTMLImageElement | null;
     const key = config.imagePathDisplay;
     if (!img || !key || !img.naturalWidth || !img.naturalHeight || getThumbnail(`image:${key}`)) { return; }
-    const size = fitThumbSize(img.naturalWidth, img.naturalHeight);
-    const canvas = document.createElement('canvas');
-    canvas.width = size.width;
-    canvas.height = size.height;
-    const context = canvas.getContext('2d');
-    if (!context) { return; }
     try {
-        setThumbnail(`image:${key}`, canvasToThumbnail(context, img, canvas));
+        const dataUrl = renderThumbnailDataUrl(img, img.naturalWidth, img.naturalHeight, { quality: 0.8 });
+        if (dataUrl) { setThumbnail(`image:${key}`, dataUrl); }
     } catch (error) {
         console.warn('[WallpaperStudio] Failed to capture home image thumbnail:', key, error);
     }
@@ -294,23 +281,13 @@ function captureVideoThumb(event: Event) {
     const video = event.currentTarget as HTMLVideoElement | null;
     const key = config.imagePathDisplay;
     if (!video || !key || !video.videoWidth || !video.videoHeight || getThumbnail(`video:${key}`)) { return; }
-    const size = fitThumbSize(video.videoWidth, video.videoHeight);
-    const canvas = document.createElement('canvas');
-    canvas.width = size.width;
-    canvas.height = size.height;
-    const context = canvas.getContext('2d');
-    if (!context) { return; }
     try {
-        setThumbnail(`video:${key}`, canvasToThumbnail(context, video, canvas));
+        const dataUrl = renderThumbnailDataUrl(video, video.videoWidth, video.videoHeight, { quality: 0.8 });
+        if (dataUrl) { setThumbnail(`video:${key}`, dataUrl); }
         video.pause();
     } catch (error) {
         console.warn('[WallpaperStudio] Failed to capture home video thumbnail:', key, error);
     }
-}
-
-function canvasToThumbnail(context: CanvasRenderingContext2D, source: CanvasImageSource, canvas: HTMLCanvasElement): string {
-    context.drawImage(source, 0, 0, canvas.width, canvas.height);
-    return canvas.toDataURL('image/jpeg', 0.8);
 }
 
 /** Wallpaper 首页优先作品封面（GIF 保留动画），不可用时复用原媒体首帧。 */
@@ -378,11 +355,17 @@ function onModeChange(mode: 'file' | 'folder' | 'wallpaper') {
 function onPrevious() { bridge.post({ type: 'previousWallpaper' }); }
 function onRandom() { bridge.post({ type: 'randomWallpaper' }); }
 function setGlobalConfig(key: 'opacity' | 'blur', value: number) {
-    bridge.post({ type: 'setConfig', key, value });
+    const revision = typeof nextRevision === 'function' ? nextRevision('config', key) : undefined;
+    bridge.post({ type: 'setConfig', key, value, ...(revision !== undefined ? { revision } : {}) });
 }
-function updateWallpaperProperty(key: string, value: unknown, wallpaperPath = config.imagePath) {
+function updateWallpaperProperty(key: string, value: unknown, wallpaperPath = config.imagePath, revision?: number) {
     if (!wallpaperPath) { return; }
-    bridge.post({ type: 'setWallpaperProperties', path: wallpaperPath, properties: { [key]: value } });
+    bridge.post({
+        type: 'setWallpaperProperties',
+        path: wallpaperPath,
+        properties: { [key]: value },
+        ...(revision !== undefined ? { revision } : {})
+    });
 }
 
 function isHexColor(value: unknown): boolean {
@@ -443,12 +426,13 @@ const propertyTimers = new Map<string, ReturnType<typeof setTimeout>>();
 function onPropertySliderInput(property: WallpaperProperty) {
     const wallpaperPath = config.imagePath;
     const value = property.value;
+    const revision = typeof nextRevision === 'function' ? nextRevision('config', 'imageProperties') : undefined;
     const timerKey = wallpaperPath + '\u0000' + property.key;
     const pending = propertyTimers.get(timerKey);
     if (pending) { clearTimeout(pending); }
     propertyTimers.set(timerKey, setTimeout(() => {
         propertyTimers.delete(timerKey);
-        updateWallpaperProperty(property.key, value, wallpaperPath);
+        updateWallpaperProperty(property.key, value, wallpaperPath, revision);
     }, 60));
 }
 
@@ -463,7 +447,7 @@ function onViewOffsetInput() {
     // 饱和裁剪：拖过头就停在最大/最小，不会弹回拖动前的值。
     cameraPanX.value = clampRange(Number(cameraPanX.value), PAN_MIN, PAN_MAX);
     cameraPanY.value = clampRange(Number(cameraPanY.value), PAN_MIN, PAN_MAX);
-    xyDirtyUntil = Date.now() + 1200;
+    const revision = typeof nextRevision === 'function' ? nextRevision('config', 'imageProperties') : undefined;
     if (viewOffsetTimer) { clearTimeout(viewOffsetTimer); }
     const wallpaperPath = config.imagePath;
     const properties = {
@@ -475,7 +459,8 @@ function onViewOffsetInput() {
         bridge.post({
             type: 'setWallpaperProperties',
             path: wallpaperPath,
-            properties
+            properties,
+            ...(revision !== undefined ? { revision } : {})
         });
     }, 60);
 }

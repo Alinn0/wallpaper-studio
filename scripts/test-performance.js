@@ -337,6 +337,7 @@ async function main() {
                 '../../../src/mediaTypes': require('../out/mediaTypes'),
                 '../composables/useStore': { config, state }, '../constants': { ActionType: {} },
                 '../utils/media': { isVideoPath: () => false, isWallpaperPkgPath: () => false },
+                '../utils/thumbnail': { renderThumbnailDataUrl: () => '' },
                 '../composables/useThumbnailCache': { getThumbnail: () => '', setThumbnail() {}, thumbnailView: () => ({}), ensureThumbnails: async () => {} }
             }, { document: { querySelectorAll: () => [] } }, output));
             assert.equal(view.visibleWallpapers.value.length, 16);

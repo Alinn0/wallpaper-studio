@@ -94,7 +94,8 @@ assert(loadingDescription, 'gallery exposes a progress description');
 const describeProgress = (loading, loaded, total) => require('vm').runInNewContext(
     '(function() {' + loadingDescription[1] + '})()', {
         showPlaylistProgress: { value: true }, isLoadingPlaylist: { value: loading },
-        state: { wallpaperLoaded: loaded, wallpaperTotal: total }, t: () => '{loaded}/{total}'
+        state: { wallpaperLoaded: loaded, wallpaperTotal: total },
+        t: (_key, params) => '{loaded}/{total}'.replace(/\{(\w+)\}/g, (m, k) => (params && k in params ? String(params[k]) : m))
     });
 assert.equal(describeProgress(true, 0, 0), '0/?', 'unknown total remains accessible');
 assert.equal(describeProgress(true, 3, 10), '3/10');
