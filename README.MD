@@ -2,7 +2,7 @@
 
 在 VS Code 背景中渲染图片、视频与 Wallpaper Engine 场景包（`.pkg`）。
 
-扩展 ID：`Alin0907.wallpaper-studio`　｜　版本：`1.0.5`　｜　协议：MIT
+扩展 ID：`Alin0907.wallpaper-studio`　｜　版本：`1.0.6`　｜　协议：MIT
 
 ---
 
@@ -26,11 +26,11 @@
 
 ### 从 VSIX 安装
 
-- **图形界面**：扩展面板（`Ctrl+Shift+X`）→ 右上角 `…` → **从 VSIX 安装…** → 选择 `wallpaper-studio-1.0.5.vsix` → **重载窗口**。
+- **图形界面**：扩展面板（`Ctrl+Shift+X`）→ 右上角 `…` → **从 VSIX 安装…** → 选择 `wallpaper-studio-1.0.6.vsix` → **重载窗口**。
 - **命令行**：
 
 ```powershell
-code --install-extension ".\releases\current\wallpaper-studio-1.0.5.vsix" --force
+code --install-extension ".\releases\current\wallpaper-studio-1.0.6.vsix" --force
 ```
 
 ### 首次运行
@@ -63,7 +63,7 @@ code --install-extension ".\releases\current\wallpaper-studio-1.0.5.vsix" --forc
 2. 点击底部播放列表栏右侧的**保存图标**，输入名称并保存播放列表。
 3. 回到 VS Code，在 Wallpaper Studio 的「壁纸列表」切换到 **Wallpaper 播放列表** 模式。
 4. 首次使用时点击 **选择 config.json**，选中 `<Steam>/steamapps/common/wallpaper_engine/config.json`。
-5. 在下拉框中选择已保存的列表；在 Wallpaper Engine 里增删壁纸或新建列表后，点击 **重新读取** 即可同步。
+5. 在下拉框中选择已保存的列表；如需恢复通过垃圾桶从列表排除的壁纸，点击 **恢复排除项** 即可（不会修改 `config.json`）。
 
 ### 面板操作说明
 
@@ -84,7 +84,7 @@ code --install-extension ".\releases\current\wallpaper-studio-1.0.5.vsix" --forc
 
 - **提示写入失败 / 权限不足**：关闭 VS Code，右键以管理员身份运行后再设置一次（macOS / Linux 会自动触发 `sudo` 提权）。
 - **VS Code 提示「安装似乎损坏」**：**不要点「还原 / Restore」**，关闭后重新打开等待插件自动恢复即可；VS Code 升级后如提示补丁过旧，点击 **应用 / Apply** 重新应用。
-- **Wallpaper 播放列表为空**：确认已在 Wallpaper Engine 中**命名并保存**播放列表（仅加入临时列表栏不会显示），保存后在面板点 **重新读取** 并在下拉框中选择；注意网页/应用程序类型壁纸不支持，会自动过滤。
+- **Wallpaper 播放列表为空**：确认已在 Wallpaper Engine 中**命名并保存**播放列表（仅加入临时列表栏不会显示），保存后在下拉框中选择；若此前误用垃圾桶排除了全部条目，可点击 **恢复排除项** 恢复；注意网页/应用程序类型壁纸不支持，会自动过滤。
 - **卸载与还原**：执行 `code --uninstall-extension Alin0907.wallpaper-studio` 会自动还原 workbench 文件。若因权限未能还原，可手动将 `<VS Code 安装目录>/resources/app/out/vs/workbench/workbench.desktop.main.js.bak` 覆盖回 `workbench.desktop.main.js`，并删除同目录下的 `css-wallpaper-studio*.css`、`js-wallpaper-studio.js`、`wallpaper-studio-scene.html`；如需清理用户数据，删除 `~/.wallpaper-studio` 即可。
 
 ---
@@ -95,8 +95,12 @@ code --install-extension ".\releases\current\wallpaper-studio-1.0.5.vsix" --forc
 
 - Node.js `^20.19.0` 或 `>=22.12.0`、npm 9+
 
+> **自行从源码构建前请先修改 `webwallgl` 依赖**：当前仓库的 [package.json](./package.json) 中 `dependencies.webwallgl` 指向作者本机相邻目录 `"file:../webwallgl/webwallgl/dist/lib"`（从插件市场或 `.vsix` 安装不受影响，已内置打包）。自行克隆源码构建时，请二选一：
+> 1. **改用 npm 官方包（推荐）**：打开 `package.json`，将 `"webwallgl": "file:../webwallgl/webwallgl/dist/lib"` 改为 `"webwallgl": "^3.2.0"`，然后执行 `npm.cmd install`（不要用 `npm ci`，因为 `package-lock.json` 锁定的是本地路径）；
+> 2. **使用本地源码构建的 WebWallGL**：将 [WebWallGL](https://github.com/oneincase/webwallgl) 克隆到本仓库同级的 `../webwallgl/webwallgl` 目录并运行 `npm.cmd run build:lib`，再回到本仓库安装依赖。
+
 ```powershell
-npm.cmd ci
+npm.cmd install
 npm.cmd --prefix webview ci
 ```
 
@@ -128,7 +132,7 @@ npm.cmd --prefix webview ci
 npm.cmd run build
 npm.cmd run test:unit
 npm.cmd run package
-code --install-extension ".\releases\current\wallpaper-studio-1.0.5.vsix" --force
+code --install-extension ".\releases\current\wallpaper-studio-1.0.6.vsix" --force
 ```
 
 ---

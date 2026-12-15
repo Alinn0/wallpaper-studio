@@ -35,6 +35,46 @@ function readJson(filePath: string): any {
     return JSON.parse(fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''));
 }
 
+/** config.json 按文件 stat 签名缓存，避免同一次同步或随机换图重复读取并解析数 MB 的配置。 */
+interface CachedConfigJson {
+    signature: string;
+    data: any;
+}
+const configJsonCache = new Map<string, CachedConfigJson>(); // 缓存已解析的 config.json，键为绝对路径
+const CONFIG_CACHE_LIMIT = 8; // 限制 config.json 内存缓存条目上限，防止多路径测试无限增长
+
+/**
+ * 读取并解析 Wallpaper Engine 的 config.json，文件签名未变时直接复用内存缓存。
+ *
+ * @param configPath config.json 的本地路径
+ * @returns 解析后的配置 JSON 对象
+ */
+function readConfigJson(configPath: string): any {
+    const resolved = path.resolve(configPath); // 归一化路径作为缓存键
+    const signature = fileStatSignature(fs.statSync(resolved), true); // 读取文件大小与时间戳签名
+    const cached = configJsonCache.get(resolved); // 查找内存中的解析缓存
+    if (cached && cached.signature === signature) { return cached.data; } // 签名未变时直接复用解析结果
+    const data = readJson(resolved); // 签名变化或首次读取时从磁盘解析
+    if (configJsonCache.size >= CONFIG_CACHE_LIMIT) { configJsonCache.clear(); } // 超过上限时清空旧缓存避免内存膨胀
+    configJsonCache.set(resolved, { signature, data }); // 写入最新签名与解析结果
+    return data; // 返回配置对象
+}
+
+/**
+ * 按移除名单重新计算播放列表条目的活跃状态，不触发任何磁盘读取。
+ *
+ * @param entries 已解析的播放列表条目
+ * @param removed 用户在插件内排除的壁纸路径列表
+ * @returns 更新 active 标记后的新条目数组
+ */
+export function applyRemovedWallpapers(entries: WallpaperEntry[], removed: string[] = []): WallpaperEntry[] {
+    const removedKeys = new Set(removed.map(normalize)); // 归一化移除路径便于 O(1) 查找
+    return entries.map(entry => {
+        const active = !removedKeys.has(normalize(entry.path)); // 判断当前条目是否未被排除
+        return entry.active === active ? entry : { ...entry, active }; // 状态未变时复用原对象引用
+    });
+}
+
 /**
  * config.json 顶层的用户节点名（壁纸引擎账号名）。
  * `?installdirectory` 这类以 `?` 开头的键是元数据，不是用户。
@@ -63,8 +103,8 @@ function readUserPlaylist(root: any, user: string, name?: string): string[] {
 }
 
 export function readWallpaperPlaylistSelection(configPath: string, storedUser = '', preferred = '') {
-    const root = readJson(configPath);
-    return selectWallpaperPlaylist(root, configPath, storedUser, preferred);
+    const root = readConfigJson(configPath); // 复用按签名缓存的 config.json 解析结果
+    return selectWallpaperPlaylist(root, configPath, storedUser, preferred); // 判定当前用户与播放列表选择
 }
 
 function selectWallpaperPlaylist(root: any, configPath: string, storedUser: string, preferred: string) {
@@ -76,7 +116,7 @@ function selectWallpaperPlaylist(root: any, configPath: string, storedUser: stri
 /** Seed webview permissions from playlist paths only; do not scan project metadata. */
 export function readWallpaperResourceDirectories(configPath: string, storedUser = '', preferred = ''): string[] {
     try {
-        const root = readJson(configPath);
+        const root = readConfigJson(configPath); // 复用按签名缓存的 config.json 解析结果
         const { user, name } = selectWallpaperPlaylist(root, configPath, storedUser, preferred);
         if (!name) { return []; }
         return [...new Set(readUserPlaylist(root, user, name).map(value => {
@@ -120,7 +160,7 @@ export interface ActiveWallpaperUser {
 
 export function getWallpaperUsers(configPath: string): string[] {
     try {
-        return listWallpaperUsers(readJson(configPath));
+        return listWallpaperUsers(readConfigJson(configPath)); // 复用按签名缓存的 config.json 解析结果
     } catch {
         return [];
     }
@@ -142,7 +182,7 @@ export function resolveActiveWallpaperUser(
 ): ActiveWallpaperUser | undefined {
     let root: any;
     try {
-        root = readJson(configPath);
+        root = readConfigJson(configPath); // 复用按签名缓存的 config.json 解析结果
     } catch {
         return undefined;
     }
@@ -384,7 +424,8 @@ const DECLARATION_FIELDS = [
  * 入口文件），直接清空缓存保证读到磁盘上的当前内容。
  */
 export function clearWallpaperProjectCache(): void {
-    projectJsonCache.clear();
+    projectJsonCache.clear(); // 清空 project.json 元数据缓存
+    configJsonCache.clear(); // 清空 config.json 解析缓存，确保手动重新读取一定回盘
 }
 
 function buildProjectDeclaration(project: any): WallpaperProjectDeclaration | undefined {
@@ -552,10 +593,10 @@ function dedupeWallpaperEntries(entries: WallpaperEntry[]): WallpaperEntry[] {
 }
 
 function resolvePlaylistPaths(configPath: string, user?: string, playlistName?: string): string[] {
-    const root = readJson(configPath);
-    const owner = user ?? findActiveWallpaperUser(root, configPath)?.user ?? '';
-    return readUserPlaylist(root, owner, playlistName)
-        .map(item => resolvePackagePath(item, configPath, root));
+    const root = readConfigJson(configPath); // 复用按签名缓存的 config.json 解析结果
+    const owner = user ?? findActiveWallpaperUser(root, configPath)?.user ?? ''; // 确定目标账号名
+    return readUserPlaylist(root, owner, playlistName) // 读取指定播放列表条目
+        .map(item => resolvePackagePath(item, configPath, root)); // 解析为本地媒体路径
 }
 
 /**
@@ -613,8 +654,12 @@ export async function readWallpaperPlaylistAsync(
 ): Promise<WallpaperEntry[]> {
     const snapshotKey = playlistSnapshotKey(configPath, user, removed, playlistName);
     if (!force) {
-        const cached = readPlaylistSnapshot(snapshotKey);
-        if (cached) { onProgress?.(cached.length, cached.length); return cached; }
+        const cached = readPlaylistSnapshot(snapshotKey); // 读取与配置/用户/列表名匹配的磁盘快照
+        if (cached) {
+            const filtered = applyRemovedWallpapers(cached, removed); // 按当前移除列表在内存中刷新 active 状态
+            onProgress?.(filtered.length, filtered.length); // 缓存命中直接回报完成进度
+            return filtered; // 返回过滤后的播放列表
+        }
     }
     const started = playlistSnapshotGeneration();
     const removedKeys = new Set(removed.map(normalize));
@@ -654,6 +699,24 @@ let playlistCache: WallpaperPlaylistCache | undefined;
  * 随机/上一张/自动轮播只需要候选路径，没必要为了取路径同步解析上百个
  * project.json；条件（config 路径 / 用户 / 移除列表）一致时直接复用。
  */
+/**
+ * 生成内存播放列表缓存键（包含移除名单，保证调用方在移除变化时不会误用旧的 active 状态）。
+ *
+ * @param configPath config.json 路径
+ * @param user 当前用户名
+ * @param removed 移除名单
+ * @param playlistName 已保存播放列表名称
+ * @returns 内存缓存键字符串
+ */
+function memoryPlaylistCacheKey(
+    configPath: string,
+    user: string | undefined,
+    removed: string[],
+    playlistName?: string
+): string {
+    return JSON.stringify([playlistSnapshotKey(configPath, user, removed, playlistName), [...removed].sort()]); // 组合磁盘快照键与排序后的移除名单
+}
+
 export function rememberWallpaperPlaylist(
     configPath: string,
     removed: string[],
@@ -662,8 +725,8 @@ export function rememberWallpaperPlaylist(
     playlistName?: string
 ): void {
     playlistCache = {
-        key: playlistSnapshotKey(configPath, user, removed, playlistName),
-        entries
+        key: memoryPlaylistCacheKey(configPath, user, removed, playlistName), // 记录包含移除名单的内存缓存键
+        entries // 保存条目引用
     };
 }
 
@@ -677,8 +740,8 @@ export function readCachedWallpaperPlaylist(
     user?: string,
     playlistName?: string
 ): WallpaperEntry[] | undefined {
-    return playlistCache?.key === playlistSnapshotKey(configPath, user, removed, playlistName)
-        ? playlistCache.entries : undefined;
+    return playlistCache?.key === memoryPlaylistCacheKey(configPath, user, removed, playlistName)
+        ? playlistCache.entries : undefined; // 仅在配置、用户、列表名与移除名单均一致时命中
 }
 
 export function removeWallpaper(

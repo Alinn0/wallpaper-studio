@@ -47,6 +47,30 @@
                 <el-button size="small" type="primary" :title="t('randomWallpaper')" @click="onRandom">
                     <el-icon><RefreshRight /></el-icon>
                 </el-button>
+                <div class="preview-actions-secondary">
+                    <el-button
+                        size="small"
+                        :type="isCurrentPinned ? 'primary' : 'default'"
+                        :disabled="!config.imagePath"
+                        :title="t(isCurrentPinned ? 'unpinWallpaper' : 'pinWallpaper')"
+                        :aria-label="t(isCurrentPinned ? 'unpinWallpaper' : 'pinWallpaper')"
+                        :aria-pressed="isCurrentPinned"
+                        @click="onPinCurrent"
+                    >
+                        <el-icon><PinIcon /></el-icon>
+                    </el-button>
+                    <el-button
+                        size="small"
+                        type="danger"
+                        plain
+                        :disabled="!config.imagePath"
+                        :title="t('removeFromPlaylist')"
+                        :aria-label="t('removeFromPlaylist')"
+                        @click="onRemoveCurrent"
+                    >
+                        <el-icon><Delete /></el-icon>
+                    </el-button>
+                </div>
             </div>
         </el-card>
 
@@ -142,7 +166,8 @@
 
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
-import { Picture, ArrowLeft, RefreshRight, Setting } from '@element-plus/icons-vue';
+import { Picture, ArrowLeft, RefreshRight, Setting, Delete } from '@element-plus/icons-vue';
+import PinIcon from '../components/PinIcon.vue';
 import { useI18n } from '../composables/useI18n';
 import { useBridge } from '../composables/useBridge';
 import { useScenePreview } from '../composables/useScenePreview';
@@ -349,11 +374,34 @@ const displayPathTitle = computed(() => state.sourceMode === 'wallpaper'
     ? (config.imagePathLabel || config.imagePath)
     : config.imagePath);
 
+/** 当前壁纸是否处于固定（置顶防轮播）状态。 */
+const isCurrentPinned = computed(() =>
+    !!config.imagePath && !!config.pinnedImagePath && samePath(config.imagePath, config.pinnedImagePath)
+);
+
 function onModeChange(mode: 'file' | 'folder' | 'wallpaper') {
     bridge.post({ type: 'setSourceMode', mode });
 }
 function onPrevious() { bridge.post({ type: 'previousWallpaper' }); }
 function onRandom() { bridge.post({ type: 'randomWallpaper' }); }
+/**
+ * 切换当前壁纸的固定状态（固定后暂停自动轮播）。
+ *
+ * @returns 无
+ */
+function onPinCurrent() {
+    if (!config.imagePath) { return; } // 无当前壁纸时不发送固定请求
+    bridge.post({ type: 'setWallpaperPinned', path: config.imagePath, pinned: !isCurrentPinned.value }); // 通知宿主切换固定状态
+}
+/**
+ * 将当前壁纸从当前来源列表中排除（不修改 Wallpaper Engine 配置文件与源文件）。
+ *
+ * @returns 无
+ */
+function onRemoveCurrent() {
+    if (!config.imagePath) { return; } // 无当前壁纸时不发送排除请求
+    bridge.post({ type: 'removePlaylistItem', path: config.imagePath, mode: state.sourceMode }); // 通知宿主从当前模式列表移除
+}
 function setGlobalConfig(key: 'opacity' | 'blur', value: number) {
     const revision = typeof nextRevision === 'function' ? nextRevision('config', key) : undefined;
     bridge.post({ type: 'setConfig', key, value, ...(revision !== undefined ? { revision } : {}) });
@@ -572,6 +620,20 @@ onUnmounted(() => {
     direction: rtl;
     color: var(--vscode-foreground);
     font-family: 'Consolas', 'SFMono-Regular', Menlo, monospace;
+}
+
+.preview-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 8px;
+    .el-button { margin-left: 0; }
+}
+.preview-actions-secondary {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: auto;
 }
 
 .section-card :deep(.el-card__header) { padding: 8px 12px; }

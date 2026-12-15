@@ -7,6 +7,17 @@
 > **版本说明**：Wallpaper Studio 是一个独立项目，扩展 ID 为 `Alin0907.wallpaper-studio`。
 > 版本号自 `1.0.0` 起算，与上游 `background-cover` 的版本序列无关。
 
+#### ver 1.0.6 (2026/12/15)
+
+- **首页新增当前壁纸快捷操作**：预览卡片右侧新增 **固定（置顶防轮播）** 与 **垃圾桶（从当前列表排除）** 按钮；排除已固定的壁纸时自动取消固定并切换到同模式下一张可用壁纸（不修改 Wallpaper Engine 的 `config.json` 与原文件）。
+- **「重新读取」替换为「恢复排除项」**：Wallpaper 播放列表页将冗余的「重新读取」按钮改为 **恢复排除项 / Restore Removed**，一键恢复通过垃圾桶从列表排除的壁纸（不修改 `config.json`）。
+- **消除重复读取与计数修正**：
+  - 删除或恢复排除壁纸时仅在内存中刷新 `active` 状态，零 `config.json` / `project.json` 重复读盘、列表不再闪现加载转圈；
+  - `config.json` 新增按文件 `stat` 签名缓存，避免单次同步与随机/上一张/自动轮播反复解析配置文件；
+  - 优化 `pushState()` 属性覆盖表读取与 `toWebviewUri()` 文件 `stat` 调用，减少冗余文件系统开销；
+  - 修正列表页加载完成后状态栏计数，删除/恢复后实时反映当前可用壁纸数。
+- **更新内置 WebWallGL 引擎构建**：内置更新版 `webwallgl`（`3.2.0`，合入 `depthparallax` mip/influence、`genericimage-v1` 颜色与 `puppet-color-blend-mode` 修复）。
+
 #### ver 1.0.5 (2026/12/09)
 
 - **修复远程开发窗口下场景背景无法渲染**：在桌面端通过远程资源管理器（Remote - SSH / WSL / Dev Containers / Tunnels）连接远程服务器时，扩展默认运行在本机 UI 端，现改为按运行时 `extensionKind` 区分宿主位置，场景包直连本机 WebSocket 临时端口并保留本地启动缓存；仅在远端 Workspace 端或 Web / `code-server` 端时通过 `asExternalUri` 转发。

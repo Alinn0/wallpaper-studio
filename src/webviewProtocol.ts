@@ -41,7 +41,7 @@ export type WebviewMessage =
     | { type: 'setSourceMode'; mode: 'file' | 'folder' | 'wallpaper' }
     | { type: 'selectWallpaperConfig' }
     | { type: 'selectWallpaperPlaylist'; name: string }
-    | { type: 'reloadWallpaperConfig' }
+    | { type: 'restoreRemovedWallpapers' }
     | { type: 'randomWallpaper' }
     | { type: 'previousWallpaper' }
     | { type: 'useWallpaper'; path: string }
@@ -146,7 +146,7 @@ export function isWebviewMessage(value: unknown): value is WebviewMessage {
     const hasValue = () => Object.prototype.hasOwnProperty.call(value, 'value');
     switch (value.type) {
         case 'ready': case 'refresh': case 'loadGallery':
-        case 'selectWallpaperConfig': case 'reloadWallpaperConfig':
+        case 'selectWallpaperConfig': case 'restoreRemovedWallpapers':
         case 'randomWallpaper': case 'previousWallpaper':
         case 'scenePreviewPage': case 'resetAll': return true;
         case 'runAction':

@@ -10,15 +10,15 @@
                 <el-icon><FolderAdd /></el-icon>
                 <span>{{ t('addDirectory') }}</span>
             </el-button>
-            <!-- Wallpaper 模式：选择配置文件 + 重新读取，各占一半 -->
+            <!-- Wallpaper 模式：选择配置文件 + 恢复排除项，各占一半 -->
             <template v-if="state.sourceMode === 'wallpaper'">
                 <el-button size="small" :title="t('selectWallpaperConfig')" @click="onSelectWallpaperConfig">
                     <el-icon><FolderOpened /></el-icon>
                     <span>{{ t('selectWallpaperConfig') }}</span>
                 </el-button>
-                <el-button size="small" :loading="reloadingConfig" :title="t('reloadWallpaperConfigHint')" @click="onReloadWallpaperConfig">
-                    <el-icon v-if="!reloadingConfig"><Refresh /></el-icon>
-                    <span>{{ t('reloadWallpaperConfig') }}</span>
+                <el-button size="small" :disabled="isLoadingPlaylist" :title="t('restoreRemovedWallpapersHint')" @click="onRestoreRemovedWallpapers">
+                    <el-icon><RefreshLeft /></el-icon>
+                    <span>{{ t('restoreRemovedWallpapers') }}</span>
                 </el-button>
             </template>
         </div>
@@ -95,7 +95,7 @@
                         :title="t(isPinned(wallpaper.path) ? 'unpinWallpaper' : 'pinWallpaper')"
                         :aria-label="t(isPinned(wallpaper.path) ? 'unpinWallpaper' : 'pinWallpaper')"
                         :aria-pressed="isPinned(wallpaper.path)" @click.stop="onPinWallpaper(wallpaper.path)">
-                        <el-icon><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3h8M9 3v6l-3 3v2h12v-2l-3-3V3M12 14v7" /></svg></el-icon>
+                        <el-icon><PinIcon /></el-icon>
                     </el-button>
                     <el-button size="small" text type="danger" :title="t('removeFromPlaylist')" @click.stop="onRemoveWallpaper(wallpaper.path)"><el-icon><Delete /></el-icon></el-button>
                     </div>
@@ -123,7 +123,8 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, onUpdated, reactive, ref, watch } from 'vue';
-import { Plus, FolderAdd, FolderOpened, Picture, VideoCamera, Delete, Loading, WarningFilled, RefreshRight, Refresh, Top } from '@element-plus/icons-vue';
+import { Plus, FolderAdd, FolderOpened, Picture, VideoCamera, Delete, Loading, WarningFilled, RefreshRight, RefreshLeft, Top } from '@element-plus/icons-vue';
+import PinIcon from '../components/PinIcon.vue';
 import { useI18n } from '../composables/useI18n';
 import { useBridge } from '../composables/useBridge';
 import { useScenePreview } from '../composables/useScenePreview';
@@ -179,9 +180,16 @@ const showPlaylistProgress = computed(() =>
 );
 
 const displayLoadingDescription = computed(() => {
+    // 非 Wallpaper 模式或无需展示进度时返回空。
     if (!showPlaylistProgress.value) { return ''; }
+    // 加载完成后展示当前列表实际可用壁纸数量（排除已移除条目），避免删项后总数不减。
+    if (!isLoadingPlaylist.value && Array.isArray(state.wallpaperPlaylist)) {
+        const activeCount = state.wallpaperPlaylist.filter(item => item.active).length; // 统计未被排除的可用壁纸数
+        return t('wallpaperPlaylistLoading', { loaded: activeCount, total: activeCount }); // 展示当前可用壁纸计数
+    }
     // 总数还没盘出来时显示 0/?，避免出现「0/0」这种像加载完了的文案。
-    const total = isLoadingPlaylist.value && state.wallpaperTotal === 0 ? '?' : String(state.wallpaperTotal);
+    const total = isLoadingPlaylist.value && state.wallpaperTotal === 0 ? '?' : String(state.wallpaperTotal); // 扫描初期总数未知时用问号占位
+    // 返回格式化后的实时扫描进度文案（末行不加行尾注释，兼容测试源码提取）。
     return t('wallpaperPlaylistLoading', { loaded: state.wallpaperLoaded, total });
 });
 
@@ -342,33 +350,19 @@ function onPick()      { bridge.post({ type: 'runAction', action: ActionType.Sel
 function onAddDir()    { bridge.post({ type: 'runAction', action: ActionType.AddDirectory }); }
 function onSelectWallpaperConfig() { bridge.post({ type: 'selectWallpaperConfig' }); }
 
-/** 重新读取当前 config.json（不重新选文件），与宿主同步生命周期绑定。 */
-const reloadPending = ref(false);
-const reloadingConfig = computed(() => reloadPending.value || state.wallpaperLoading);
-let reloadTimer: ReturnType<typeof setTimeout> | undefined;
-function clearReloadTimer() {
-    if (reloadTimer) { clearTimeout(reloadTimer); reloadTimer = undefined; }
-}
-watch(() => state.wallpaperLoading, (loading, wasLoading) => {
-    if (loading || (wasLoading && !loading)) {
-        reloadPending.value = false;
-        clearReloadTimer();
-    }
-});
 function onSelectSavedWallpaperPlaylist(name: string) {
     bridge.post({ type: 'selectWallpaperPlaylist', name });
 }
 
-function onReloadWallpaperConfig() {
-    if (reloadingConfig.value) { return; }
-    reloadPending.value = true;
-    for (const source of Object.keys(failedProjectCovers)) { delete failedProjectCovers[source]; }
-    bridge.post({ type: 'reloadWallpaperConfig' });
-    // 兜底复位：配置文件丢失时宿主不会进入 wallpaperLoading=true，防止按钮永久转圈。
-    clearReloadTimer();
-    reloadTimer = setTimeout(() => { reloadPending.value = false; reloadTimer = undefined; }, 3000);
+/**
+ * 恢复当前列表中通过垃圾桶排除的壁纸（不修改 Wallpaper Engine 配置文件）。
+ *
+ * @returns 无
+ */
+function onRestoreRemovedWallpapers() {
+    if (isLoadingPlaylist.value) { return; } // 播放列表仍在加载时不重复发起恢复请求
+    bridge.post({ type: 'restoreRemovedWallpapers' }); // 通知宿主清空插件侧排除列表并刷新视图
 }
-onUnmounted(clearReloadTimer);
 function onRandomWallpaper() { bridge.post({ type: 'randomWallpaper' }); }
 function onSelectWallpaper(wallpaper: { path: string }) {
     bridge.post({ type: 'useWallpaper', path: wallpaper.path });

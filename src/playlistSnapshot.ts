@@ -14,8 +14,17 @@ function stamp(target: string): string {
     } catch { return 'missing'; }
 }
 
-export function playlistSnapshotKey(config: string, user: string | undefined, removed: string[], playlistName?: string): string {
-    return JSON.stringify([path.resolve(config), stamp(config), user || '', [...removed].sort(), playlistName ?? null]);
+/**
+ * 生成播放列表磁盘快照的缓存键（不包含移除列表，移除状态在读取时按内存过滤，避免删 1 项就重扫整份列表）。
+ *
+ * @param config Wallpaper Engine config.json 文件路径
+ * @param user 当前识别到的 Wallpaper Engine 用户名
+ * @param _removed 兼容保留参数，不再纳入磁盘快照键
+ * @param playlistName 已保存播放列表名称
+ * @returns 序列化后的快照缓存键
+ */
+export function playlistSnapshotKey(config: string, user: string | undefined, _removed: string[] = [], playlistName?: string): string {
+    return JSON.stringify([path.resolve(config), stamp(config), user || '', playlistName ?? null]); // 仅按配置文件签名、用户与列表名区分磁盘快照
 }
 
 export function playlistDependencies(paths: string[]): Array<[string, string]> {

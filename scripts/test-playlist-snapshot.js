@@ -34,7 +34,15 @@ async function main() {
         'a different saved playlist cannot reuse the first playlist snapshot');
     fs.writeFileSync(metadata, JSON.stringify({ type: 'video', file: 'video.mp4', title: 'Changed and longer title' }));
     assert.equal((await engine.readWallpaperPlaylistAsync(config, [], 'Alice'))[0].title, 'Changed and longer title');
-    assert.equal((await engine.readWallpaperPlaylistAsync(config, [media], 'Alice'))[0].active, false, 'removal cannot reuse another filter');
+    const readForRemoved = fs.readFileSync, removedReads = [];
+    fs.readFileSync = function(file, ...args) { removedReads.push(String(file)); return readForRemoved.call(this, file, ...args); };
+    try {
+        assert.equal((await engine.readWallpaperPlaylistAsync(config, [media], 'Alice'))[0].active, false, 'removal updates active flag from disk snapshot');
+        assert.ok(!removedReads.includes(config) && !removedReads.includes(metadata), 'removal reuses disk snapshot without reopening config/projects');
+        engine.readWallpaperPlaylistSelection(config, 'Alice', '1');
+        engine.readWallpaperPlaylistSelection(config, 'Alice', '1');
+        assert.ok(!removedReads.includes(config), 'repeated playlist selection reuses cached config.json');
+    } finally { fs.readFileSync = readForRemoved; }
     assert.deepEqual(await engine.readWallpaperPlaylistAsync(config, [], 'Bob'), [], 'account cache must never cross users');
     const forced = [];
     await engine.readWallpaperPlaylistAsync(config, [], 'Alice', (...v) => forced.push(v), true);

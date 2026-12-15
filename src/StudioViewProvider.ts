@@ -29,6 +29,7 @@ import {
     DEFAULT_WALLPAPER_CONFIG,
     WallpaperEntry,
     WallpaperProperty,
+    applyRemovedWallpapers,
     hasWallpaperConfig,
     readRemovedWallpapers,
     getWallpaperProjectProperties,
@@ -70,6 +71,7 @@ import { getAppConfig, onDidChangeSettings, resetSettings, saveDisplayFps } from
 import { ExtensionMessage, isWebviewMessage, ToastLevel, WebviewMessage } from './webviewProtocol';
 import { createSceneRenderConfig } from './sceneRender';
 import { resolveBlendModeValue } from './backgroundCss';
+import { fileStatSignature } from './jsonFileStore';
 import { isPathInsideFolder, normalizeComparablePath } from './pathComparison';
 import { clearRuntimeState } from './runtimeStore';
 
@@ -125,6 +127,8 @@ export class StudioViewProvider implements WebviewViewProvider {
     private wallpaperSyncKey = '';
     /** 已完成的读取结果；文件签名、用户或移除名单变化时自动失效。 */
     private wallpaperCompletedKey = '';
+    /** 已完成读取的基础键（不含移除名单）；仅移除名单变化时可直接在内存中刷新 active。 */
+    private wallpaperBaseCompletedKey = '';
     private wallpaperSyncGeneration = 0;
     private sourceModeGeneration = 0;
     /** Last client edit revision acknowledged by the host, echoed back on state snapshots. */
@@ -186,11 +190,15 @@ export class StudioViewProvider implements WebviewViewProvider {
         this.sourceMode = normalizeSourceMode(gs.get(SOURCE_MODE_KEY));
         if (this.sourceMode !== previousMode) { this.sourceModeGeneration++; }
         this.wallpaperConfigPath = gs.get(WALLPAPER_CONFIG_KEY, DEFAULT_WALLPAPER_CONFIG);
-        const propertiesOnly = keys.every(key => key === WALLPAPER_PROPERTIES_KEY);
+        const propertiesOnly = keys.every(key => key === WALLPAPER_PROPERTIES_KEY); // 是否仅有壁纸属性覆盖变更
+        const removedOrPropertiesOnly = keys.every(key => key === WALLPAPER_REMOVED_KEY || key === WALLPAPER_PROPERTIES_KEY); // 是否仅涉及移除名单或属性变更
         const discoveringUser = keys.length === 1 && keys[0] === WALLPAPER_USER_KEY
             && this.wallpaperSyncPromise && this.wallpaperUser === gs.get<string>(WALLPAPER_USER_KEY, '');
-        if (!propertiesOnly && !discoveringUser && this.galleryRequested && this.sourceMode === 'wallpaper') {
-            await this.syncWallpaperPlaylist();
+        const updatedRemovedInMemory = keys.includes(WALLPAPER_REMOVED_KEY)
+            && this.applyRemovedWallpapersInMemory(); // 仅移除名单变化且配置未变时直接就地刷新 active 状态
+        const skipPlaylistSync = propertiesOnly || (removedOrPropertiesOnly && updatedRemovedInMemory); // 内存快路径已覆盖或仅属性变更时跳过整表同步
+        if (!skipPlaylistSync && !discoveringUser && this.galleryRequested && this.sourceMode === 'wallpaper') {
+            await this.syncWallpaperPlaylist(); // 配置变化或内存快路径未命中时回退同步
         }
         if (keys.includes(WALLPAPER_PROPERTIES_KEY)) {
             const current = resolveCurrentImagePath(getAppConfig().get<string>('imagePath') || '');
@@ -318,23 +326,27 @@ export class StudioViewProvider implements WebviewViewProvider {
             : '';
         // 当前背景的完整 Wallpaper Engine 配置项：三种来源共用同一份解析结果，
         // 不再依赖首页去列表里按路径反查（路径归一化不一致时会查不到）。
+        const imagePropertyOverrides = imagePath ? getWallpaperPropertyOverrides(gs, imagePath) : {}; // 提前读取一次覆盖表，避免在 map 内逐属性重复 stat/深拷贝
         const imageProperties = this.withViewProperties(
             getWallpaperProjectProperties(imagePath).map(property => ({
                 ...property,
-                value: getWallpaperPropertyOverrides(gs, imagePath)[property.key] ?? property.value
+                value: imagePropertyOverrides[property.key] ?? property.value
             })),
             imagePath
         );
         const imageProject = getWallpaperProjectDeclaration(imagePath);
-        const localFiles = includeGallery && this.galleryRequested ? getLocalFiles().map(p => ({
-            path: p,
-            display: this.toWebviewUri(p),
-            name: this.basename(p),
-            properties: getWallpaperProjectProperties(p).map(property => ({
-                ...property,
-                value: getWallpaperPropertyOverrides(gs, p)[property.key] ?? property.value
-            }))
-        })) : [];
+        const localFiles = includeGallery && this.galleryRequested ? getLocalFiles().map(p => {
+            const overrides = getWallpaperPropertyOverrides(gs, p); // 每个本地文件仅读取一次属性覆盖表
+            return {
+                path: p,
+                display: this.toWebviewUri(p),
+                name: this.basename(p),
+                properties: getWallpaperProjectProperties(p).map(property => ({
+                    ...property,
+                    value: overrides[property.key] ?? property.value
+                }))
+            };
+        }) : [];
 
         const folder = expandPathVariables(cfg.get<string>('randomImageFolder') || '');
         const removedFolderImages = new Set(gs.get<string[]>(FOLDER_REMOVED_KEY, []) || []);
@@ -435,16 +447,19 @@ export class StudioViewProvider implements WebviewViewProvider {
                     wallpaperTotal: this.wallpaperTotal,
                     // 首页不需要完整播放列表。只在用户打开图库后构造 URI、属性和媒体信息，
                     // 避免首屏把几百个项目交给 Webview 的 Vue 响应式系统。
-                    wallpaperPlaylist: includeGallery && this.galleryRequested ? this.wallpaperEntries.map(entry => ({
-                        ...entry,
-                        preview: entry.preview ? this.toWebviewUri(entry.preview) : '',
-                        mediaSource: this.toWebviewUri(entry.path),
-                        sceneSource: entry.sceneSource ? this.toWebviewUri(entry.sceneSource) : '',
-                        properties: entry.properties.map(property => ({
-                            ...property,
-                            value: getWallpaperPropertyOverrides(gs, entry.path)[property.key] ?? property.value
-                        }))
-                    })) : []
+                    wallpaperPlaylist: includeGallery && this.galleryRequested ? this.wallpaperEntries.map(entry => {
+                        const overrides = entry.properties.length ? getWallpaperPropertyOverrides(gs, entry.path) : {}; // 有属性时才读取覆盖表且每项仅读一次
+                        return {
+                            ...entry,
+                            preview: entry.preview ? this.toWebviewUri(entry.preview) : '',
+                            mediaSource: this.toWebviewUri(entry.path),
+                            sceneSource: entry.sceneSource ? this.toWebviewUri(entry.sceneSource) : '',
+                            properties: entry.properties.map(property => ({
+                                ...property,
+                                value: overrides[property.key] ?? property.value
+                            }))
+                        };
+                    }) : []
                 }
             }
         };
@@ -720,22 +735,9 @@ export class StudioViewProvider implements WebviewViewProvider {
                 return;
             }
 
-            case 'reloadWallpaperConfig': {
-                // 重新读取当前 config.json：清缓存 → 重新解析 → 重建列表。
-                // 只读，不修改 config.json，也不动磁盘上的壁纸文件。
-                if (!fs.existsSync(this.wallpaperConfigPath)) {
-                    this.toast('找不到 Wallpaper 配置文件，请先选择 config.json', 'error');
-                    return;
-                }
-                await this.syncWallpaperPlaylist(true);
-                const total = this.wallpaperEntries.length;
-                if (!total) {
-                    this.toast(this.wallpaperNotice || '配置里没有可用的壁纸（仅支持场景包与视频）', 'warning');
-                } else {
-                    this.toast(`已重新读取配置，共 ${total} 张壁纸`, 'info');
-                }
-                this.pushState();
-                return;
+            case 'restoreRemovedWallpapers': {
+                await this.restoreRemovedWallpapers(); // 恢复在当前列表中通过垃圾桶排除的壁纸
+                return; // 恢复完成后结束消息处理
             }
 
             case 'randomWallpaper':
@@ -776,16 +778,22 @@ export class StudioViewProvider implements WebviewViewProvider {
             case 'removePlaylistItem': {
                 const target = msg.path;
                 const key = this.normalizePath(target);
-                // 仅移除对应来源的成员资格，不修改原始壁纸文件。
+                // 仅移除对应来源的成员资格，不修改原始壁纸文件或 Wallpaper Engine 配置文件。
                 if (msg.mode === 'wallpaper') {
-                    await removeWallpaper(this.ctx.globalState, target);
-                    await this.syncWallpaperPlaylist();
+                    await removeWallpaper(this.ctx.globalState, target); // 将壁纸路径记录到插件的排除列表
+                    if (!this.applyRemovedWallpapersInMemory() && this.galleryRequested) {
+                        await this.syncWallpaperPlaylist(); // 内存快路径未命中且图库已打开时回退同步（例如配置在外部刚改过）
+                    }
                 } else if (msg.mode === 'folder') {
                     await mutateState(this.ctx.globalState, FOLDER_REMOVED_KEY, [] as string[], removed =>
                         removed.some(item => this.normalizePath(item) === key) ? removed : [...removed, target]);
                     this.folderCache = undefined;
                 }
                 if (msg.mode === 'file') { await removeLocalFile(target); }
+                const pinned = getPinnedImagePath(); // 读取当前固定壁纸路径
+                if (pinned && this.normalizePath(pinned) === key) {
+                    await PickList.setWallpaperPinned(target, false); // 被排除的壁纸若处于固定状态则同步取消固定
+                }
                 // 移除的正好是当前壁纸：自动切到同模式下仍可用的一张，
                 // 避免界面显示"一个已经不在列表里"的壁纸。
                 const current = resolveCurrentImagePath(
@@ -909,7 +917,8 @@ export class StudioViewProvider implements WebviewViewProvider {
         this.wallpaperPropertyDirty = false;
         this.wallpaperSyncGeneration++;
         this.wallpaperSyncPromise = undefined;
-        this.wallpaperCompletedKey = '';
+        this.wallpaperCompletedKey = ''; // 重置已完成播放列表签名
+        this.wallpaperBaseCompletedKey = ''; // 重置基础完成签名防止重置后误复用旧内存列表
         if (this.thumbnailWriteTimer) { clearTimeout(this.thumbnailWriteTimer); }
         this.pendingThumbnails.clear();
         await getAppConfig().update('autoStatus', false, true);
@@ -977,34 +986,93 @@ export class StudioViewProvider implements WebviewViewProvider {
     }
 
     /**
+     * 恢复当前列表中通过垃圾桶排除的壁纸（仅清空插件自身的排除名单，不修改 Wallpaper Engine 配置文件）。
+     *
+     * @returns 恢复完成时 resolve 的 Promise
+     */
+    private async restoreRemovedWallpapers(): Promise<void> {
+        const removed = readRemovedWallpapers(this.ctx.globalState); // 读取当前已排除的壁纸路径名单
+        if (!removed.length) {
+            this.toast('当前没有已排除的壁纸', 'info'); // 名单为空时直接提示，不触发多余读写
+            return; // 提前返回
+        }
+        await this.ctx.globalState.update(WALLPAPER_REMOVED_KEY, []); // 清空插件侧记录的排除名单
+        if (!this.applyRemovedWallpapersInMemory() && this.galleryRequested) {
+            await this.syncWallpaperPlaylist(); // 仅在内存快路径未命中且图库已打开时回退同步
+        }
+        this.toast(`已恢复 ${removed.length} 项已排除壁纸`, 'info'); // 提示已恢复的条目数量
+        this.pushState(); // 立即推送最新列表状态给面板
+    }
+
+    /**
+     * 生成不含移除名单的播放列表基础签名，用于判断 config.json 与列表选择是否未变。
+     *
+     * @returns 序列化后的配置路径、文件签名与播放列表名称键
+     */
+    private wallpaperPlaylistBaseKey(): string {
+        let signature = 'missing'; // 文件不存在时使用固定占位签名
+        try {
+            signature = fileStatSignature(fs.statSync(this.wallpaperConfigPath), true); // 复用统一文件签名工具生成 stat 签名
+        } catch { /* A newly created file invalidates the missing-file result. */ }
+        return JSON.stringify([
+            this.wallpaperConfigPath, signature,
+            this.ctx.globalState.get<string>(WALLPAPER_PLAYLIST_KEY, '')
+        ]); // 返回不含移除名单的基础键
+    }
+
+    /**
+     * 生成包含移除名单的播放列表完整内容签名。
+     *
+     * @returns 序列化后的基础键与移除名单组合键
+     */
+    private wallpaperPlaylistContentKey(): string {
+        return JSON.stringify([
+            this.wallpaperPlaylistBaseKey(),
+            readRemovedWallpapers(this.ctx.globalState)
+        ]); // 组合基础键与当前移除名单
+    }
+
+    /**
+     * 当 config.json、用户与所选播放列表均未变时，仅按最新移除名单在内存中刷新 active 状态，
+     * 避免删除单张壁纸时重复读取 config.json 与 project.json。
+     *
+     * @returns 若命中已有内存列表并完成就地更新则返回 true，否则返回 false
+     */
+    private applyRemovedWallpapersInMemory(): boolean {
+        if (this.wallpaperSyncPromise || !this.wallpaperBaseCompletedKey) { return false; } // 正在同步或尚未完成过加载时不就地更新
+        const baseKey = this.wallpaperPlaylistBaseKey(); // 计算当前配置与列表的基础键
+        const storedUser = this.ctx.globalState.get<string>(WALLPAPER_USER_KEY, ''); // 读取当前记住的用户
+        if (this.wallpaperBaseCompletedKey !== JSON.stringify([baseKey, storedUser])) { return false; } // 配置或用户已变化则回退完整同步
+        const removed = readRemovedWallpapers(this.ctx.globalState); // 读取最新的排除名单
+        this.wallpaperEntries = applyRemovedWallpapers(this.wallpaperEntries, removed); // 仅在内存中刷新每项 active 标记
+        if (this.wallpaperEntries.length) {
+            rememberWallpaperPlaylist(this.wallpaperConfigPath, removed, this.wallpaperUser, this.wallpaperEntries, this.wallpaperPlaylistName); // 同步更新内存候选缓存
+        }
+        this.wallpaperCompletedKey = JSON.stringify([JSON.stringify([baseKey, removed]), storedUser]); // 推进已完成键避免后续重复扫描
+        return true; // 已在内存中完成更新
+    }
+
+    /**
      * 重新读取 config.json 的播放列表。
      *
      * 只读「当前正在运行的用户」的节点：先按可信度判定用户，
      * 判定结果与上次不同就当作换账号，强制清缓存整份重读。
      *
-     * @param force 为 true 时先清空 project.json 缓存，保证读到磁盘上的最新内容
+     * @param force 为 true 时先清空 project.json 与 config.json 缓存，保证读到磁盘上的最新内容
      *              （「重新读取配置」按钮用）。
+     * @returns 同步完成时 resolve 的 Promise
      */
-    private wallpaperPlaylistContentKey(): string {
-        let signature = 'missing';
-        try {
-            const stat = fs.statSync(this.wallpaperConfigPath);
-            signature = `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
-        } catch { /* A newly created file invalidates the missing-file result. */ }
-        return JSON.stringify([
-            this.wallpaperConfigPath, signature, readRemovedWallpapers(this.ctx.globalState),
-            this.ctx.globalState.get<string>(WALLPAPER_PLAYLIST_KEY, '')
-        ]);
-    }
-
     private syncWallpaperPlaylist(force = false): Promise<void> {
         const configPath = this.wallpaperConfigPath;
-        const contentKey = this.wallpaperPlaylistContentKey();
+        const baseKey = this.wallpaperPlaylistBaseKey(); // 记录本次同步对应的基础键
+        const contentKey = JSON.stringify([baseKey, readRemovedWallpapers(this.ctx.globalState)]); // 组合完整内容键
         const storedUser = this.ctx.globalState.get<string>(WALLPAPER_USER_KEY, '');
         const key = JSON.stringify([contentKey, storedUser]);
         if (!force && this.wallpaperSyncPromise && key === this.wallpaperSyncKey) { return this.wallpaperSyncPromise; }
         if (!force && !this.wallpaperSyncPromise && key === this.wallpaperCompletedKey) { return Promise.resolve(); }
-        this.wallpaperCompletedKey = '';
+        if (!force && this.applyRemovedWallpapersInMemory()) { return Promise.resolve(); } // 仅移除名单变化时直接内存刷新，不重读磁盘
+        this.wallpaperCompletedKey = ''; // 重置已完成播放列表签名
+        this.wallpaperBaseCompletedKey = ''; // 重置基础完成签名防止重置后误复用旧内存列表 // 开始新一轮同步前清掉旧基础键，防止失败后误复用
         const generation = ++this.wallpaperSyncGeneration;
         this.wallpaperSyncKey = key;
         const sync = this.syncWallpaperPlaylistImpl(force, generation, configPath, contentKey).then(success => {
@@ -1012,6 +1080,7 @@ export class StudioViewProvider implements WebviewViewProvider {
             if (success && generation === this.wallpaperSyncGeneration && contentKey === this.wallpaperPlaylistContentKey()
                 && (currentUser === storedUser || currentUser === this.wallpaperUser)) {
                 this.wallpaperCompletedKey = JSON.stringify([contentKey, currentUser]);
+                this.wallpaperBaseCompletedKey = JSON.stringify([baseKey, currentUser]); // 记录基础键供后续删除操作就地复用
             }
         });
         this.wallpaperSyncPromise = sync;
@@ -1160,10 +1229,9 @@ export class StudioViewProvider implements WebviewViewProvider {
         if (!p) { return ''; }
         const local = p;
         try {
-            if (!fs.existsSync(local)) { return ''; }
+            const stat = fs.statSync(local); // 直接 stat 校验存在并取签名，省去前置 existsSync 的重复系统调用
             this.ensureRootForFile(local);
             const uri = this.view!.webview.asWebviewUri(Uri.file(local)).toString();
-            const stat = fs.statSync(local);
             return `${uri}?v=${stat.mtimeMs}-${stat.size}-${stat.ctimeMs}`;
         } catch {
             return '';

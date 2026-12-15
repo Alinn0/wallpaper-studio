@@ -427,8 +427,45 @@ async function scenario(label, run) {
     assert.equal(cached.wallpaperEntries.length, 2);
     globalState.set('wallpaperStudioWallpaperRemoved', [items[0]]);
     await cached.handleMessage({ type: 'loadGallery' });
-    assert.equal(playlistReads, 4, 'removed-list changes invalidate completed results');
+    assert.equal(playlistReads, 3, 'removed-list changes update active flags in memory without rescanning config/projects');
     assert.equal(cached.wallpaperEntries.find(entry => entry.path === items[0]).active, false);
+
+    // 删除后通过 refresh 重新读取：config.json 不变，排除项保持 active=false。
+    const configBeforeReload = fs.readFileSync(configPath, 'utf8');
+    await cached.handleMessage({ type: 'refresh' });
+    assert.equal(playlistReads, 4, 'explicit refresh rescans from disk');
+    assert.equal(fs.readFileSync(configPath, 'utf8'), configBeforeReload, 'refresh and removal never modify config.json');
+    assert.equal(cached.wallpaperEntries.filter(entry => entry.active).length, 1, 'removed wallpaper stays excluded after refresh');
+
+    // 通过 removePlaylistItem 移除已固定壁纸：命中内存快路径不重读磁盘，且自动取消固定。
+    const originalSetPinned = PickList.setWallpaperPinned;
+    const unpinnedCalls = [];
+    PickList.setWallpaperPinned = async (targetPath, pinned) => { unpinnedCalls.push([targetPath, pinned]); return true; };
+    try {
+        await windowState.setCurrentImagePath(items[1], { pin: true });
+        await cached.handleMessage({ type: 'removePlaylistItem', path: items[1], mode: 'wallpaper' });
+        assert.equal(playlistReads, 4, 'removePlaylistItem updates memory in-place without rescanning config/projects');
+        assert.equal(cached.wallpaperEntries.find(entry => entry.path === items[1]).active, false, 'removed item is marked inactive immediately');
+        assert.deepEqual(unpinnedCalls, [[items[1], false]], 'removing a pinned wallpaper automatically unpins it');
+    } finally {
+        PickList.setWallpaperPinned = originalSetPinned;
+    }
+
+    // 点击「恢复排除项」：清空排除名单、在内存中恢复全部条目（不重读磁盘、不改 config.json）。
+    posted.length = 0;
+    await cached.handleMessage({ type: 'restoreRemovedWallpapers' });
+    assert.equal(playlistReads, 4, 'restoreRemovedWallpapers updates memory in-place without rescanning config/projects');
+    assert.equal(fs.readFileSync(configPath, 'utf8'), configBeforeReload, 'restoreRemovedWallpapers never modifies config.json');
+    assert.equal(cached.wallpaperEntries.filter(entry => entry.active).length, 2, 'all previously removed entries become active again');
+    const restoreToast = posted.find(entry => entry.message.type === 'toast');
+    assert.ok(restoreToast && restoreToast.message.text.includes('已恢复 2 项'), `restore toast should report restored count, got: ${restoreToast && restoreToast.message.text}`);
+
+    // 名单已为空时再次点击「恢复排除项」：仅轻提示，不重读磁盘。
+    posted.length = 0;
+    await cached.handleMessage({ type: 'restoreRemovedWallpapers' });
+    assert.equal(playlistReads, 4, 'empty restore does not rescan disk');
+    const emptyRestoreToast = posted.find(entry => entry.message.type === 'toast');
+    assert.ok(emptyRestoreToast && emptyRestoreToast.message.text.includes('没有已排除'), `empty restore toast expected, got: ${emptyRestoreToast && emptyRestoreToast.message.text}`);
 
     changed.OtherAccount = changed[user];
     fs.writeFileSync(configPath, JSON.stringify(changed), 'utf8');
