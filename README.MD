@@ -2,7 +2,7 @@
 
 在 VS Code 背景中渲染图片、视频与 Wallpaper Engine 场景包（`.pkg`）。
 
-扩展 ID：`Alin0907.wallpaper-studio`　｜　版本：`1.0.6`　｜　协议：MIT
+扩展 ID：`Alin0907.wallpaper-studio`　｜　版本：`1.0.7`　｜　协议：MIT
 
 ---
 
@@ -26,11 +26,11 @@
 
 ### 从 VSIX 安装
 
-- **图形界面**：扩展面板（`Ctrl+Shift+X`）→ 右上角 `…` → **从 VSIX 安装…** → 选择 `wallpaper-studio-1.0.6.vsix` → **重载窗口**。
+- **图形界面**：扩展面板（`Ctrl+Shift+X`）→ 右上角 `…` → **从 VSIX 安装…** → 选择 `wallpaper-studio-1.0.7.vsix` → **重载窗口**。
 - **命令行**：
 
 ```powershell
-code --install-extension ".\releases\current\wallpaper-studio-1.0.6.vsix" --force
+code --install-extension ".\releases\current\wallpaper-studio-1.0.7.vsix" --force
 ```
 
 ### 首次运行
@@ -132,7 +132,7 @@ npm.cmd --prefix webview ci
 npm.cmd run build
 npm.cmd run test:unit
 npm.cmd run package
-code --install-extension ".\releases\current\wallpaper-studio-1.0.6.vsix" --force
+code --install-extension ".\releases\current\wallpaper-studio-1.0.7.vsix" --force
 ```
 
 ---

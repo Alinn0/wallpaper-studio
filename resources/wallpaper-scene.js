@@ -61,6 +61,18 @@
     let poster;
     let posterTimer;
     let mountChain = Promise.resolve();
+    /** 宿主窗口显式上报的隐藏状态（undefined 表示尚未上报，退回本 iframe 的 document.hidden）。 */
+    let hostHidden;
+    /** 当前是否已对场景调用 pause()，避免重复 pause/resume。 */
+    let scenePaused = false;
+    /** 可见态渲染心跳看门狗定时器：兜底修复 WebWallGL 偶发 rt.raf 残留导致循环停摆。 */
+    let watchdogTimer;
+    /** 看门狗检测间隔（毫秒）。 */
+    var WATCHDOG_INTERVAL_MS = 2000;
+    /** 连续无帧输出超过该阈值判定为渲染停摆（毫秒）。 */
+    var STALL_THRESHOLD_MS = 2500;
+    /** 最近一次检测到停摆的时间戳，避免频繁重启。 */
+    let lastWatchdogKickAt = 0;
 
     async function showPoster(value) {
         if (!value) throw new Error("Previous scene snapshot unavailable");
@@ -132,9 +144,66 @@
         });
     }
 
+    /**
+     * 判断当前渲染页面是否处于隐藏状态（优先采信宿主窗口上报的可见性）。
+     *
+     * @returns 隐藏时返回 true，可见时返回 false
+     */
+    function isSceneHidden() {
+        if (typeof hostHidden === 'boolean') return hostHidden || document.hidden; // 宿主或 iframe 任一隐藏均视为不可见
+        return !!document.hidden; // 未收到宿主状态时退回 iframe 自身可见性
+    }
+
+    /**
+     * 启动可见态渲染心跳检测：若窗口可见但引擎连续超过阈值未出帧，先 pause 清掉残留 rt.raf 再 resume 重启循环。
+     *
+     * @returns 无
+     */
+    function startRenderWatchdog() {
+        if (watchdogTimer) return; // 已在运行则不重复创建定时器
+        watchdogTimer = setInterval(function() {
+            if (!scene || capturing || isSceneHidden()) return; // 无场景、缩略图抓取或窗口隐藏时不干预
+            if (typeof scene.getStats !== 'function') return; // 测试桩或旧版运行时无 getStats 时跳过
+            try {
+                const stats = scene.getStats(); // 读取引擎当前帧率与运行状态
+                if (!stats || stats.running || stats.idle || stats.occluded) return; // 正常运行、静态空闲或被遮挡时不干预
+                const now = performance.now(); // 获取当前高精度时间戳
+                if (now - lastWatchdogKickAt < STALL_THRESHOLD_MS) return; // 冷却期内不重复拉起
+                lastWatchdogKickAt = now; // 记录本次拉起时间
+                scene.pause(); // 强制清理可能残留的失效 rt.raf 句柄
+                scene.resume(); // 重置 frameGate 并重新调度渲染循环
+                scenePaused = false; // 同步本地暂停状态为运行中
+            } catch (e) { /* 忽略状态查询异常，避免影响主循环 */ }
+        }, WATCHDOG_INTERVAL_MS);
+    }
+
+    /**
+     * 停止可见态渲染心跳检测定时器。
+     *
+     * @returns 无
+     */
+    function stopRenderWatchdog() {
+        if (!watchdogTimer) return; // 未启动时直接返回
+        clearInterval(watchdogTimer); // 清除定时器
+        watchdogTimer = undefined; // 复位句柄
+    }
+
+    /**
+     * 按当前可见性同步场景暂停与恢复状态。
+     *
+     * @returns 无
+     */
     function syncSceneVisibility() {
-        if (!scene) return;
-        if (document.hidden) scene.pause(); else scene.resume();
+        if (!scene) return; // 尚未挂载场景时不处理
+        if (isSceneHidden()) {
+            if (!scenePaused) {
+                scene.pause(); // 窗口不可见时暂停渲染
+                scenePaused = true; // 记录已暂停状态
+            }
+            return; // 暂停后结束
+        }
+        scene.resume(); // 窗口恢复可见时无条件尝试恢复渲染（防止漏接 visibilitychange）
+        scenePaused = false; // 同步为运行态
     }
     document.addEventListener('visibilitychange', syncSceneVisibility);
     window.addEventListener('focus', syncSceneVisibility);
@@ -228,10 +297,18 @@
             announceReady();
             return;
         }
+        // 宿主窗口转发的可见性/焦点变化：沙箱 iframe 设了 pointer-events:none 不会触发 focus，
+        // 必须由宿主主动通知恢复，防止最小化/切窗后永久停在暂停态。
+        if (message.type === 'visibility') {
+            hostHidden = !!message.hidden; // 更新宿主上报的隐藏状态
+            syncSceneVisibility(); // 立即同步场景暂停或恢复
+            return; // 处理完毕
+        }
         if (message.type === 'set-properties') { applyTargetFps(message.targetFps, message.maxFps); }
         if (message.type === 'set-properties' && scene && message.properties) {
             scene.setProperties(message.properties);
             applyViewOffset(message.properties);
+            if (!isSceneHidden() && scenePaused) { syncSceneVisibility(); } // 可见态下若仍处于暂停标记则顺带恢复
             return;
         }
         if (typeof message.token !== 'string') return;
@@ -243,10 +320,12 @@
         }
         if (message.type === 'dispose' && message.token === token) {
             generation++;
+            stopRenderWatchdog(); // 销毁场景时停止心跳看门狗
             if (scene) {
                 scene.destroy({ releasePkgCache: true });
                 scene = undefined;
             }
+            scenePaused = false; // 复位暂停标记
             token = '';
             currentProperties = {};
             lastPoster = '';
@@ -308,10 +387,14 @@
                 mountTimeoutMs: 30000,
                 volume: 0,
                 scripts: true,
+                autoQuality: false, // 关闭 WebWallGL 自动降画质，防止低帧波动时自动缩减视频贴图分辨率或降档后处理特效
                 properties: message.properties || {},
                 onError: function(error) {
                     if (currentGeneration !== generation) return;
-                    parent.postMessage({ type: 'scene-error', token: message.token, message: String(error && error.message || error) }, '*');
+                    const errName = error && error.name ? String(error.name) : ''; // 提取错误类型名称
+                    const errMsg = String(error && error.message || error); // 提取可读错误信息
+                    const recoverable = !!(scene && !capturing) || errName === 'ContextLostError'; // 运行期上下文丢失或已挂载后的异常允许宿主自动重挂载
+                    parent.postMessage({ type: 'scene-error', token: message.token, message: errMsg, recoverable: recoverable }, '*'); // 通知宿主发生错误及是否可恢复
                 },
                 bake: false
             });
@@ -321,9 +404,18 @@
             }
 
             scene = instance;
+            scenePaused = false; // 新挂载实例默认处于运行态
+            lastWatchdogKickAt = performance.now(); // 初始化看门狗冷却起点，避免挂载初期误触发
             currentProperties = message.properties || {};
             applyViewOffset();
             installFitGuard(instance);
+            // 阻止默认 contextlost 行为，确保浏览器允许后续重建 WebGL 上下文。
+            const mountedCanvas = host.querySelector('canvas'); // 获取场景主画布
+            if (mountedCanvas && typeof mountedCanvas.addEventListener === 'function') {
+                mountedCanvas.addEventListener('webglcontextlost', function(event) {
+                    if (event && typeof event.preventDefault === 'function') event.preventDefault(); // 允许上下文恢复与后续重挂载
+                });
+            }
             // 补发挂载前收到的指针，首帧就能带正确的视差/鼠标跟随角度。
             if (lastPointer && !lastPointer.leave) {
                 try { instance.pushPointer(lastPointer.u, lastPointer.v, lastPointer.buttons, lastPointer.mods); } catch (e) { /* 忽略 */ }
@@ -342,7 +434,11 @@
             parent.postMessage({ type: 'scene-ready', token: token, poster: firstPoster,
                 mountMs: performance.now() - startedAt }, '*');
             dismissPoster(currentGeneration);
-            if (document.hidden) instance.pause();
+            if (isSceneHidden()) {
+                instance.pause(); // 挂载完成时若窗口已不可见则进入暂停
+                scenePaused = true; // 记录暂停状态
+            }
+            if (!message.capture) { startRenderWatchdog(); } // 背景渲染开启心跳看门狗，防渲染循环意外停摆
             if (message.capture) {
                 void captureFirstFrame(currentGeneration, message.token);
             }
@@ -351,7 +447,10 @@
             // Release it even if this load was cancelled or superseded.
             const failedInstance = instance || (error && error.instance);
             if (failedInstance) {
-                if (scene === failedInstance) scene = undefined;
+                if (scene === failedInstance) {
+                    scene = undefined;
+                    stopRenderWatchdog(); // 场景销毁且无活跃实例时停止心跳看门狗
+                }
                 failedInstance.destroy({ releasePkgCache: true });
             }
             if (currentGeneration !== generation) return;

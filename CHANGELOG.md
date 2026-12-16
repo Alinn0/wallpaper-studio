@@ -7,6 +7,14 @@
 > **版本说明**：Wallpaper Studio 是一个独立项目，扩展 ID 为 `Alin0907.wallpaper-studio`。
 > 版本号自 `1.0.0` 起算，与上游 `background-cover` 的版本序列无关。
 
+#### ver 1.0.7 (2026/12/16)
+
+- **修复场景渲染自动降画质**：在 `WebWallGL.mount` 中显式关闭 `autoQuality: false`，彻底禁用 WebWallGL `3.2.0` 默认开启的两套自动降档机制（低帧波动时视频纹理分辨率 `1.0 → 0.5 → 0.35 → 0.25` 阶梯缩水，以及后处理特效 `high → medium → low → off` 自动降档）。
+- **修复场景背景渲染自动停止**：
+  - 宿主窗口在 `focus`、`visibilitychange` 与 `scene-ready` 时主动向沙箱 iframe 同步可见性，解决 `pointer-events: none` iframe 漏收焦点事件导致切窗/最小化后永久停在暂停态的问题；
+  - 新增可见态渲染心跳看门狗，在窗口可见但引擎因 `rt.raf` 残留导致循环停摆时自动通过 `pause() + resume()` 重启渲染循环；
+  - 监听画布 `webglcontextlost` 并在锁屏/休眠唤醒或运行期可恢复错误时按指数退避（最多 3 次）自动重挂载场景。
+
 #### ver 1.0.6 (2026/12/15)
 
 - **首页新增当前壁纸快捷操作**：预览卡片右侧新增 **固定（置顶防轮播）** 与 **垃圾桶（从当前列表排除）** 按钮；排除已固定的壁纸时自动取消固定并切换到同模式下一张可用壁纸（不修改 Wallpaper Engine 的 `config.json` 与原文件）。

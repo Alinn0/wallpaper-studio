@@ -115,15 +115,21 @@ async function main() {
         let rejectMount;
         const parent = { postMessage: message => messages.push(message) };
         const timers = new Set();
+        const intervals = [];
+        let fakeNow = 1000;
+        let mockRunning = true;
         const schedule = (fn, ms) => { const id = setTimeout(() => { timers.delete(id); fn(); }, ms); timers.add(id); return id; };
-        const box = { document, parent, performance, console, Uint8Array,
+        const box = { document, parent, performance: { now: () => fakeNow }, console, Uint8Array,
             setTimeout: schedule, clearTimeout: id => { clearTimeout(id); timers.delete(id); },
-            requestAnimationFrame: fn => schedule(() => fn(performance.now()), 1), cancelAnimationFrame: clearTimeout,
+            setInterval: (fn) => { intervals.push(fn); return intervals.length; },
+            clearInterval: (id) => { if (id > 0 && id <= intervals.length) intervals[id - 1] = null; },
+            requestAnimationFrame: fn => schedule(() => fn(fakeNow), 1), cancelAnimationFrame: clearTimeout,
             addEventListener: (type, fn) => { handlers[type] = fn; }, matchMedia: () => ({ matches: false }),
             WebWallGL: { bytesSource: (_bytes, _project, key) => key, mount: async (host, options) => {
                 active++; maximum = Math.max(maximum, active); events.push('mount'); mounts.push(options);
                 let destroyed = false;
                 const instance = { setFps(value) { events.push('fps:' + value); }, setCoverAlign() {}, setFit() {}, pushPointer() {}, setProperties() {},
+                    getStats() { return { running: mockRunning, idle: false, occluded: false, fps: mockRunning ? 60 : 0 }; },
                     pause() { events.push('pause'); }, resume() { events.push('resume'); },
                     destroy(options) {
                         assert.equal(options.releasePkgCache, true);
@@ -159,6 +165,7 @@ async function main() {
             assert.ok(events.indexOf('poster-added') < events.indexOf('destroy'), 'old frame must be covered before destruction');
             assert.equal(maximum, 1, 'no overlapping live GPU scenes');
             assert.equal(mounts[0].fps, 60);
+            assert.equal(mounts[0].autoQuality, false, 'disable automatic video-scale and post-processing downgrade'); // 确保关闭 WebWallGL 自动降画质
             assert.equal(mounts[1].fps, 144, 'scene uses the persisted maximum without sampling');
             send({ type: 'set-properties', properties: {}, targetFps: 240, maxFps: 165 });
             assert.ok(events.includes('fps:165'), 'manual re-read hot-updates the active scene cap');
@@ -172,8 +179,15 @@ async function main() {
             events.length = 0; handlers.focus(); assert.ok(events.includes('resume'), 'focus recovers a paused scene');
             events.length = 0; document.hidden = true; handlers.pageshow(); assert.ok(!events.includes('resume'), 'hidden scene stays paused');
             document.hidden = false; handlers.pageshow();
+            events.length = 0; send({ type: 'visibility', hidden: true }); assert.ok(events.includes('pause'), 'host hidden message pauses scene');
+            events.length = 0; send({ type: 'visibility', hidden: false }); assert.ok(events.includes('resume'), 'host visible message resumes scene');
+            // 模拟可见态下渲染循环停摆（running=false）：看门狗应先 pause 再 resume 拉起循环。
+            events.length = 0; mockRunning = false; fakeNow += 4000;
+            intervals.filter(Boolean).forEach(fn => fn());
+            assert.deepEqual(events.slice(0, 2), ['pause', 'resume'], 'watchdog resets stalled render loop via pause+resume');
+            mockRunning = true;
             mounts[1].onError(Error('late GPU failure'));
-            assert.ok(messages.some(m => m.type === 'scene-error' && m.message === 'late GPU failure'), 'late render errors reach host');
+            assert.ok(messages.some(m => m.type === 'scene-error' && m.message === 'late GPU failure' && m.recoverable === true), 'late render errors reach host with recoverable flag');
             assert.ok(messages.find(message => message.token === 'second' && message.type === 'scene-ready').mountMs >= 0);
             send({ type: 'dispose', token: 'second' });
             assert.equal(active, 0); assert.equal(nodes.length, 0);
@@ -213,7 +227,7 @@ async function main() {
         const loader = Object.create(FileDom.prototype).getLoaderJs();
         new vm.Script(loader.replace(/import\.meta\.url/g, "'file:///workbench/js-wallpaper-studio.js'"));
         const ast = ts.createSourceFile('loader.js', loader, ts.ScriptTarget.ES2020, true, ts.ScriptKind.JS);
-        const names = new Set(['disposeScene', 'attachScenePointer', 'detachScenePointer', 'queueScenePointer', 'sendScenePackage', 'loadScenePackage', 'applyScene']);
+        const names = new Set(['disposeScene', 'syncSceneVisibility', 'attachScenePointer', 'detachScenePointer', 'queueScenePointer', 'sendScenePackage', 'loadScenePackage', 'applyScene']);
         const parts = [];
         const visit = node => { if (ts.isFunctionDeclaration(node) && names.has(node.name?.text)) parts.push(node.getText(ast)); ts.forEachChild(node, visit); };
         visit(ast); assert.equal(parts.length, names.size);

@@ -213,6 +213,8 @@ export function createWorkbenchRuntime(options: RuntimeOptions): string {
                 state.generation++;
                 state.pendingBytes = null;
                 state.startupWrite = null;
+                state.pendingRecovery = false; // 清除待执行的上下文丢失恢复标记
+                if (state.recoveryTimer) { clearTimeout(state.recoveryTimer); state.recoveryTimer = null; } // 取消尚未触发的自动重挂载定时器
                 if (state.fetchController) { state.fetchController.abort(); state.fetchController = null; }
                 if (state.frame && state.frame.contentWindow) {
                     try {
@@ -233,6 +235,26 @@ export function createWorkbenchRuntime(options: RuntimeOptions): string {
                     }
                     if (state.frame) state.frame.remove();
                     targetWindow.__wallpaperStudioSceneState = undefined;
+                }
+            }
+
+            /**
+             * 将宿主窗口的可见性同步给场景 iframe，避免沙箱 iframe 漏收焦点事件导致永久暂停。
+             *
+             * @param targetWindow 目标 Electron 窗口对象
+             * @returns 无
+             */
+            function syncSceneVisibility(targetWindow) {
+                const state = targetWindow && targetWindow.__wallpaperStudioSceneState; // 读取该窗口的场景状态
+                if (!state || !state.frame || !state.frame.contentWindow) return; // 无有效场景 iframe 时直接返回
+                const hidden = !!(targetWindow.document && targetWindow.document.hidden); // 读取宿主窗口当前隐藏状态
+                try {
+                    state.frame.contentWindow.postMessage({ type: 'visibility', hidden: hidden }, '*'); // 通知场景 iframe 同步暂停/恢复
+                } catch (e) { /* iframe 已卸载时忽略 */ }
+                if (!hidden && state.pendingRecovery && state.config && !state.loading && !state.ready) {
+                    state.pendingRecovery = false; // 消费挂起的恢复标记
+                    state.token = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2); // 分配新会话 token 防止旧错误回包干扰
+                    loadScenePackage(targetWindow, state); // 窗口回到可见态后自动重挂载场景
                 }
             }
 
@@ -440,6 +462,9 @@ export function createWorkbenchRuntime(options: RuntimeOptions): string {
                                 notifyWallpaperRender(targetWindow, state.config, 'ready');
                                 state.loading = false;
                                 state.ready = true;
+                                state.recoveryAttempts = 0; // 挂载成功后重置自动恢复计数
+                                state.pendingRecovery = false; // 清除待恢复标记
+                                if (state.recoveryTimer) { clearTimeout(state.recoveryTimer); state.recoveryTimer = null; } // 清理残留恢复定时器
                                 persistSceneStartupWrite(targetWindow, state);
                                 // Poster 已不再展示，此处保留调用以清除可能残留的旧 poster 元素（兼容性）
                                 clearWallpaperPoster(targetWindow);
@@ -458,13 +483,36 @@ export function createWorkbenchRuntime(options: RuntimeOptions): string {
                                 recordWallpaperTiming(targetWindow, 'scene-mount', Number(message.mountMs) || 0);
                                 recordWallpaperTiming(targetWindow, 'renderer-switch-ready', performance.now() - state.requestedAt);
                                 frame.contentWindow.postMessage({ type: 'set-properties', properties: state.config.properties || {}, targetFps: state.config.targetFps, maxFps: state.config.maxFps }, '*');
+                                syncSceneVisibility(targetWindow); // 首帧就绪后立即同步一次宿主窗口真实可见性
                             } else if (message.type === 'scene-error') {
+                                const wasReady = !!state.ready; // 记录出错前场景是否已在正常运行
                                 if (state.onError) state.onError(new Error(message.message));
                                 notifyWallpaperRender(targetWindow, state.config, 'error', message.message);
                                 state.loading = false;
                                 state.ready = false;
                                 state.startupWrite = null;
                                 console.error('[WallpaperStudio] Scene render failed:', message.message);
+                                // 运行期发生 WebGL 上下文丢失或可恢复异常时，按退避策略自动重挂载。
+                                const MAX_SCENE_RECOVERY_ATTEMPTS = 3; // 单次场景会话允许的最大自动重挂载次数
+                                const SCENE_RECOVERY_BASE_DELAY_MS = 1000; // 自动重挂载指数退避基础延迟（毫秒）
+                                const attempts = state.recoveryAttempts || 0; // 读取已重试次数
+                                if (message.recoverable && wasReady && state.config && attempts < MAX_SCENE_RECOVERY_ATTEMPTS) {
+                                    state.recoveryAttempts = attempts + 1; // 递增自动恢复计数
+                                    if (targetWindow.document && targetWindow.document.hidden) {
+                                        state.pendingRecovery = true; // 窗口隐藏时延后到恢复可见再重挂载
+                                    } else {
+                                        const recoveryGeneration = state.generation; // 捕获当前代数防止误覆盖后续切换
+                                        const delayMs = SCENE_RECOVERY_BASE_DELAY_MS * Math.pow(2, attempts); // 指数退避（1s / 2s / 4s）
+                                        if (state.recoveryTimer) clearTimeout(state.recoveryTimer); // 清理旧定时器
+                                        state.recoveryTimer = registerTimer(setTimeout(function() {
+                                            state.recoveryTimer = null; // 清空定时器句柄
+                                            if (targetWindow.__wallpaperStudioSceneState !== state || state.generation !== recoveryGeneration || !state.config) return; // 状态已变更时取消恢复
+                                            if (targetWindow.document && targetWindow.document.hidden) { state.pendingRecovery = true; return; } // 触发时若已隐藏则转为挂起
+                                            state.token = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2); // 分配新 token
+                                            loadScenePackage(targetWindow, state); // 重新加载并挂载场景
+                                        }, delayMs));
+                                    }
+                                }
                             }
                         };
                         targetWindow.__wallpaperStudioSceneState = state;
@@ -827,11 +875,13 @@ export function createWorkbenchRuntime(options: RuntimeOptions): string {
             // 2. Backup Hook: Check on window focus / visibility return
             // This ensures that if the status bar trigger is missed, the background updates when returning to the window.
             registerListener(window, 'focus', () => {
+                syncSceneVisibility(window); // 窗口获焦时立即通知场景 iframe 恢复渲染
                 if (Date.now() - lastCssLoadAt > 800) {
                     scheduleLoadCss('focus', 0);
                 }
             });
             registerListener(document, 'visibilitychange', () => {
+                syncSceneVisibility(window); // 窗口可见性变化时立即同步给场景 iframe
                 if (!document.hidden && Date.now() - lastCssLoadAt > 800) {
                     scheduleLoadCss('visibility', 0);
                 }
